@@ -57,3 +57,25 @@ data class StrategyEntity(
     val indicators: String,
     val createdAt: Long = System.currentTimeMillis(),
 )
+
+@Entity(tableName = "chat_history")
+data class ChatHistoryEntity(
+    @PrimaryKey val id: String,
+    val isUser: Boolean,
+    val text: String,
+    val commandBadge: String? = null,
+    val youtubeQuery: String? = null,
+    val musicQuery: String? = null,
+    val mediaImagesJson: String? = null,
+    val isFromVoice: Boolean = false,
+    val category: String? = null,
+    val timestamp: Long = System.currentTimeMillis(),
+)
+
+@Entity(tableName = "action_logs")
+data class ActionLogEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val category: String = "SYSTEM", // TRADE, CHAT, VOICE, MEDIA, AI, SYSTEM
+    val message: String,
+    val createdAt: Long = System.currentTimeMillis(),
+)

@@ -45,3 +45,30 @@ interface StrategyDao {
     @Query("DELETE FROM strategies WHERE id = :id")
     suspend fun deleteById(id: Long)
 }
+
+@Dao
+interface ChatHistoryDao {
+    @Query("SELECT * FROM chat_history ORDER BY timestamp ASC")
+    fun observeAllAsc(): Flow<List<ChatHistoryEntity>>
+
+    @Query("SELECT * FROM chat_history ORDER BY timestamp DESC LIMIT :limit")
+    suspend fun getRecent(limit: Int = 200): List<ChatHistoryEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(entry: ChatHistoryEntity)
+
+    @Query("DELETE FROM chat_history")
+    suspend fun clearAll()
+}
+
+@Dao
+interface ActionLogDao {
+    @Query("SELECT * FROM action_logs ORDER BY createdAt DESC LIMIT 500")
+    fun observeRecent(): Flow<List<ActionLogEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(entry: ActionLogEntity): Long
+
+    @Query("DELETE FROM action_logs")
+    suspend fun clearAll()
+}

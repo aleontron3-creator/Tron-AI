@@ -1,6 +1,7 @@
 package com.example
 
 import android.os.Bundle
+import android.webkit.CookieManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -71,7 +72,7 @@ private enum class TronTab(
     ANALYST("Analyst", Icons.Filled.Analytics, Icons.Outlined.Analytics, "nav_analyst"),
     PLAN("Plan", Icons.Filled.Schedule, Icons.Outlined.Schedule, "nav_plan"),
     ORDERS("Orders", Icons.Filled.CandlestickChart, Icons.Outlined.CandlestickChart, "nav_orders"),
-    REPORTS("Reports", Icons.Filled.Assessment, Icons.Outlined.Assessment, "nav_reports"),
+    REPORTS("History", Icons.Filled.Assessment, Icons.Outlined.Assessment, "nav_reports"),
 }
 
 class MainActivity : ComponentActivity() {
@@ -88,6 +89,16 @@ class MainActivity : ComponentActivity() {
                 TronAiApp()
             }
         }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        runCatching { CookieManager.getInstance().flush() }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        runCatching { CookieManager.getInstance().flush() }
     }
 }
 

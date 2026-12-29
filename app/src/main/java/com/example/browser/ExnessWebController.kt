@@ -87,11 +87,24 @@ data class BrowserUiState(
 
 class ExnessWebController(
     private val onBlockedExternalUrl: (String) -> Unit = {},
+    private val onUrlPersisted: (String) -> Unit = {},
 ) {
     private var webView: WebView? = null
 
     private val _state = MutableStateFlow(BrowserUiState())
     val state: StateFlow<BrowserUiState> = _state.asStateFlow()
+
+    fun setInitialUrl(url: String) {
+        if (ExnessDomainPolicy.isAllowedUrl(url)) {
+            _state.value = _state.value.copy(currentUrl = url)
+        }
+    }
+
+    fun flushCookies() {
+        runCatching {
+            CookieManager.getInstance().flush()
+        }
+    }
 
     private val _liveTerminal = MutableStateFlow(LiveTerminalSnapshot())
     val liveTerminal: StateFlow<LiveTerminalSnapshot> = _liveTerminal.asStateFlow()
@@ -203,6 +216,10 @@ class ExnessWebController(
                     canGoBack = v?.canGoBack() == true,
                     canGoForward = v?.canGoForward() == true,
                 )
+                if (ExnessDomainPolicy.isAllowedUrl(safeUrl) && !safeUrl.startsWith("blob:")) {
+                    onUrlPersisted(safeUrl)
+                }
+                flushCookies()
             }
 
             override fun onReceivedError(
@@ -251,6 +268,7 @@ class ExnessWebController(
     }
 
     fun detach() {
+        flushCookies()
         webView = null
     }
 
@@ -279,7 +297,9 @@ class ExnessWebController(
             blockedDomainAlert = null,
             lastActionStatus = "Loading ${ExnessDomainPolicy.extractHost(normalized)}",
         )
+        onUrlPersisted(normalized)
         webView?.loadUrl(normalized)
+        flushCookies()
         return true
     }
 

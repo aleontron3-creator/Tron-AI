@@ -1,8 +1,13 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.view.ViewGroup
 import android.webkit.WebView
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -39,12 +44,16 @@ import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOut
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import kotlinx.coroutines.delay
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -85,6 +94,7 @@ import com.example.browser.DomElement
 import com.example.browser.ExnessDomainPolicy
 import com.example.ui.AnalysisUiState
 import com.example.ui.TronViewModel
+import com.example.ui.components.ChatPanelWithYouTube
 import com.example.ui.components.LiveTradeDeckSheetContent
 import com.example.ui.components.TronAvatarImage
 import com.example.ui.theme.AmberContainer
@@ -112,12 +122,72 @@ fun TerminalScreen(
     val instantArmed by viewModel.instantExecutionArmed.collectAsStateWithLifecycle()
     val maxLotCap by viewModel.maxLotCap.collectAsStateWithLifecycle()
     val session by viewModel.sessionState.collectAsStateWithLifecycle()
+    val isSpeaking by viewModel.isSpeaking.collectAsStateWithLifecycle()
+    val isMuted by viewModel.isMuted.collectAsStateWithLifecycle()
+    val isAlwaysListening by viewModel.isAlwaysListening.collectAsStateWithLifecycle()
+    val isListening by viewModel.isListening.collectAsStateWithLifecycle()
+    val partialTranscript by viewModel.partialTranscript.collectAsStateWithLifecycle()
+    val isContinuousThinking by viewModel.isContinuousThinking.collectAsStateWithLifecycle()
+    val latestLiveThought by viewModel.latestLiveThought.collectAsStateWithLifecycle()
+    val activeVoiceName by viewModel.activeVoiceName.collectAsStateWithLifecycle()
+    val activeYouTubeUrl by viewModel.activeYouTubeUrl.collectAsStateWithLifecycle()
+    val activeYouTubeTitle by viewModel.activeYouTubeTitle.collectAsStateWithLifecycle()
+    val activeMediaKind by viewModel.activeMediaKind.collectAsStateWithLifecycle()
+    val autoPlayFirstTrigger by viewModel.autoPlayFirstTrigger.collectAsStateWithLifecycle()
 
     var urlDraft by remember(browserState.currentUrl) { mutableStateOf(browserState.currentUrl) }
     var showElementsSheet by remember { mutableStateOf(false) }
     var showCopilotSheet by remember { mutableStateOf(false) }
     var showTradeDeckSheet by remember { mutableStateOf(false) }
     var showExtraControls by remember { mutableStateOf(false) }
+    var voiceFeedbackError by remember { mutableStateOf<String?>(null) }
+    var didRequestMicOnce by remember { mutableStateOf(false) }
+
+    val activateAlwaysOn: () -> Unit = {
+        voiceFeedbackError = null
+        viewModel.configureAlwaysOnVoice(
+            permissionGranted = true,
+            onFatalError = { err -> voiceFeedbackError = err },
+        )
+    }
+
+    val recordAudioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            activateAlwaysOn()
+        } else {
+            viewModel.setAlwaysListening(false)
+            voiceFeedbackError = "Mic permission off. Tap the mic button whenever you want hands-free listening."
+        }
+    }
+
+    // Start always-on hands-free listening by default when Terminal launches
+    LaunchedEffect(Unit) {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            activateAlwaysOn()
+        } else if (!didRequestMicOnce) {
+            didRequestMicOnce = true
+            recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    LaunchedEffect(browserState.isLoading, browserState.progress, browserState.currentUrl) {
+        if (!browserState.isLoading && browserState.progress == 100) {
+            viewModel.onExnessPageOpened(browserState.currentUrl)
+        }
+    }
+
+    LaunchedEffect(voiceFeedbackError) {
+        if (voiceFeedbackError != null) {
+            delay(4000L)
+            voiceFeedbackError = null
+        }
+    }
 
     LaunchedEffect(browserState.lastActionStatus) {
         if (browserState.lastActionStatus != null) {
@@ -472,10 +542,80 @@ fun TerminalScreen(
                     Spacer(modifier = Modifier.height(4.dp))
                 }
 
+                // Live spoken thought / hands-free listening ticker (tap to open Chat Panel & media player)
+                Surface(
+                    color = when {
+                        voiceFeedbackError != null -> AmberContainer.copy(alpha = 0.7f)
+                        isSpeaking -> MaterialTheme.colorScheme.secondaryContainer
+                        else -> MaterialTheme.colorScheme.surfaceContainer
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        when {
+                            isSpeaking -> EmeraldBull.copy(alpha = 0.6f)
+                            isAlwaysListening && isListening -> CyanPulse.copy(alpha = 0.45f)
+                            else -> MaterialTheme.colorScheme.outlineVariant
+                        },
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 6.dp)
+                        .clickable { showCopilotSheet = true }
+                        .testTag("live_thought_ticker"),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Icon(
+                            imageVector = when {
+                                isSpeaking -> Icons.AutoMirrored.Filled.VolumeUp
+                                isAlwaysListening && partialTranscript.isNotBlank() -> Icons.Default.Mic
+                                else -> Icons.Default.Psychology
+                            },
+                            contentDescription = "Tron live voice status",
+                            tint = when {
+                                isSpeaking -> EmeraldBull
+                                isAlwaysListening && partialTranscript.isNotBlank() -> CyanPulse
+                                isAlwaysListening -> EmeraldBull
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = when {
+                                isAlwaysListening && partialTranscript.isNotBlank() -> "\"$partialTranscript\""
+                                voiceFeedbackError != null -> voiceFeedbackError.orEmpty()
+                                else -> latestLiveThought
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (activeYouTubeUrl != null) {
+                            Text(
+                                text = if (activeMediaKind == "SONG") "SONG ON" else "VIDEO ON",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = AmberTarget,
+                            )
+                        } else if (isAlwaysListening) {
+                            Text(
+                                text = "MIC ON",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = EmeraldBull,
+                            )
+                        }
+                    }
+                }
+
                 // AI Action Bar
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Button(
@@ -542,6 +682,34 @@ fun TerminalScreen(
                             imageVector = Icons.Default.TouchApp,
                             contentDescription = "Inspect and click page buttons",
                             tint = CyanPulse,
+                        )
+                    }
+
+                    FilledTonalIconButton(
+                        onClick = {
+                            if (isAlwaysListening) {
+                                viewModel.toggleAlwaysListening()
+                            } else {
+                                val granted = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.RECORD_AUDIO,
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (granted) {
+                                    viewModel.toggleAlwaysListening()
+                                    activateAlwaysOn()
+                                } else {
+                                    recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            }
+                        },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("voice_mic_button"),
+                    ) {
+                        Icon(
+                            imageVector = if (isAlwaysListening) Icons.Default.Mic else Icons.Default.MicOff,
+                            contentDescription = if (isAlwaysListening) "Always-on mic is ON — tap to switch off" else "Mic is OFF — tap to switch on",
+                            tint = if (isAlwaysListening) EmeraldBull else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
 
@@ -622,10 +790,26 @@ fun TerminalScreen(
             sheetState = sheetState,
             containerColor = MaterialTheme.colorScheme.surface,
         ) {
-            CopilotChatSheetContent(
+            ChatPanelWithYouTube(
                 messages = chatMessages,
                 isStreaming = isStreaming,
-                onSend = { viewModel.sendCopilotPrompt(it) },
+                isSpeaking = isSpeaking,
+                isMuted = isMuted,
+                isAlwaysListening = isAlwaysListening,
+                isContinuousThinking = isContinuousThinking,
+                bossOutEnabled = session.bossOutEnabled,
+                voiceName = activeVoiceName,
+                activeYouTubeUrl = activeYouTubeUrl,
+                activeYouTubeTitle = activeYouTubeTitle,
+                activeMediaKind = activeMediaKind,
+                autoPlayFirstTrigger = autoPlayFirstTrigger,
+                onToggleMute = { viewModel.toggleVoiceMute() },
+                onToggleContinuousThinking = { viewModel.toggleContinuousThinking() },
+                onOpenYouTube = { query, isSong -> viewModel.openYouTubeInChat(query, isSong) },
+                onConnectYouTube = { viewModel.openYouTubeSignIn() },
+                onCloseYouTube = { viewModel.closeYouTubeInChat() },
+                onFetchImages = { query -> viewModel.fetchImagesIntoChat(query) },
+                onSend = { viewModel.sendCopilotPrompt(it, fromVoice = false) },
             )
         }
     }
@@ -732,112 +916,6 @@ private fun DomElementsSheetContent(
                             )
                         }
                     }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun CopilotChatSheetContent(
-    messages: List<ChatMessage>,
-    isStreaming: Boolean,
-    onSend: (String) -> Unit,
-) {
-    var draft by remember { mutableStateOf("") }
-    val listState = rememberLazyListState()
-
-    LaunchedEffect(messages.size, messages.lastOrNull()?.text?.length) {
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
-        }
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp)
-            .padding(bottom = 24.dp),
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            TronAvatarImage(size = 34.dp)
-            Column {
-                Text("Tron AI Copilot", style = MaterialTheme.typography.titleLarge)
-                Text(
-                    text = "Live Gemini AI Logic • Exness context aware",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = EmeraldBull,
-                )
-            }
-        }
-        Spacer(modifier = Modifier.height(12.dp))
-        LazyColumn(
-            state = listState,
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(300.dp),
-        ) {
-            items(messages, key = { it.id }) { msg ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = if (msg.isUser) Arrangement.End else Arrangement.Start,
-                ) {
-                    Surface(
-                        color = if (msg.isUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(
-                            1.dp,
-                            if (msg.isUser) CyanPulse.copy(alpha = 0.4f) else MaterialTheme.colorScheme.outlineVariant,
-                        ),
-                        modifier = Modifier.padding(
-                            start = if (msg.isUser) 40.dp else 0.dp,
-                            end = if (msg.isUser) 0.dp else 40.dp,
-                        ),
-                    ) {
-                        Text(
-                            text = msg.text,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.padding(12.dp),
-                        )
-                    }
-                }
-            }
-        }
-        Spacer(modifier = Modifier.height(10.dp))
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            OutlinedTextField(
-                value = draft,
-                onValueChange = { draft = it },
-                placeholder = { Text("Ask about entries, exits, or strategy...") },
-                singleLine = true,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("copilot_chat_input"),
-            )
-            FilledTonalIconButton(
-                onClick = {
-                    onSend(draft)
-                    draft = ""
-                },
-                enabled = !isStreaming && draft.isNotBlank(),
-                modifier = Modifier
-                    .size(48.dp)
-                    .testTag("copilot_send_button"),
-            ) {
-                if (isStreaming) {
-                    CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                } else {
-                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send message", tint = CyanPulse)
                 }
             }
         }
