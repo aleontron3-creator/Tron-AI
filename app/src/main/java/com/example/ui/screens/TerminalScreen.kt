@@ -1,15 +1,21 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.speech.RecognizerIntent
 import android.view.ViewGroup
 import android.webkit.WebView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,6 +33,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -71,6 +78,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -78,6 +86,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -87,7 +96,11 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import java.util.Locale
 import com.example.R
 import com.example.ai.ChatMessage
 import com.example.browser.DomElement
@@ -104,7 +117,7 @@ import com.example.ui.theme.CrimsonContainer
 import com.example.ui.theme.CyanPulse
 import com.example.ui.theme.EmeraldBull
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun TerminalScreen(
     viewModel: TronViewModel,
@@ -126,7 +139,10 @@ fun TerminalScreen(
     val isMuted by viewModel.isMuted.collectAsStateWithLifecycle()
     val isAlwaysListening by viewModel.isAlwaysListening.collectAsStateWithLifecycle()
     val isListening by viewModel.isListening.collectAsStateWithLifecycle()
+    val audioLevel by viewModel.audioLevel.collectAsStateWithLifecycle()
     val partialTranscript by viewModel.partialTranscript.collectAsStateWithLifecycle()
+    val voiceAvailable by viewModel.voiceAvailable.collectAsStateWithLifecycle()
+    val voiceStatus by viewModel.voiceStatus.collectAsStateWithLifecycle()
     val isContinuousThinking by viewModel.isContinuousThinking.collectAsStateWithLifecycle()
     val latestLiveThought by viewModel.latestLiveThought.collectAsStateWithLifecycle()
     val activeVoiceName by viewModel.activeVoiceName.collectAsStateWithLifecycle()
@@ -151,6 +167,37 @@ fun TerminalScreen(
         )
     }
 
+    val systemVoiceLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val spoken = result.data
+                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()
+                ?.trim()
+                .orEmpty()
+            if (spoken.isNotBlank()) {
+                viewModel.sendCopilotPrompt(spoken, fromVoice = true)
+            }
+        }
+        if (viewModel.isAlwaysListening.value) {
+            viewModel.restartVoiceListeningNow()
+        }
+    }
+
+    val launchSystemVoicePrompt: () -> Unit = {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to Tron AI")
+        }
+        try {
+            systemVoiceLauncher.launch(intent)
+        } catch (_: ActivityNotFoundException) {
+            voiceFeedbackError = "No voice recognition app installed on this device. Use chat text instead."
+        }
+    }
+
     val recordAudioPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
@@ -173,6 +220,33 @@ fun TerminalScreen(
         } else if (!didRequestMicOnce) {
             didRequestMicOnce = true
             recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    // Resume/pause voice recognition cleanly with app lifecycle (e.g. after granting mic permission in Settings)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    viewModel.onAppForegroundChanged(true)
+                    val granted = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.RECORD_AUDIO,
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (granted && viewModel.isAlwaysListening.value) {
+                        activateAlwaysOn()
+                    }
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    viewModel.onAppForegroundChanged(false)
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
@@ -561,52 +635,87 @@ fun TerminalScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(bottom = 6.dp)
-                        .clickable { showCopilotSheet = true }
+                        .clickable {
+                            if (!voiceAvailable && voiceFeedbackError == null && !isSpeaking) {
+                                launchSystemVoicePrompt()
+                            } else {
+                                showCopilotSheet = true
+                            }
+                        }
                         .testTag("live_thought_ticker"),
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                    ) {
-                        Icon(
-                            imageVector = when {
-                                isSpeaking -> Icons.AutoMirrored.Filled.VolumeUp
-                                isAlwaysListening && partialTranscript.isNotBlank() -> Icons.Default.Mic
-                                else -> Icons.Default.Psychology
-                            },
-                            contentDescription = "Tron live voice status",
-                            tint = when {
-                                isSpeaking -> EmeraldBull
-                                isAlwaysListening && partialTranscript.isNotBlank() -> CyanPulse
-                                isAlwaysListening -> EmeraldBull
-                                else -> MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Text(
-                            text = when {
-                                isAlwaysListening && partialTranscript.isNotBlank() -> "\"$partialTranscript\""
-                                voiceFeedbackError != null -> voiceFeedbackError.orEmpty()
-                                else -> latestLiveThought
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (activeYouTubeUrl != null) {
-                            Text(
-                                text = if (activeMediaKind == "SONG") "SONG ON" else "VIDEO ON",
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                color = AmberTarget,
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            Icon(
+                                imageVector = when {
+                                    isSpeaking -> Icons.AutoMirrored.Filled.VolumeUp
+                                    isAlwaysListening && (partialTranscript.isNotBlank() || audioLevel > 0.15f) -> Icons.Default.Mic
+                                    else -> Icons.Default.Psychology
+                                },
+                                contentDescription = "Tron live voice status",
+                                tint = when {
+                                    isSpeaking -> EmeraldBull
+                                    isAlwaysListening && (partialTranscript.isNotBlank() || audioLevel > 0.15f) -> CyanPulse
+                                    isAlwaysListening -> EmeraldBull
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(16.dp),
                             )
-                        } else if (isAlwaysListening) {
                             Text(
-                                text = "MIC ON",
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                color = EmeraldBull,
+                                text = when {
+                                    isAlwaysListening && partialTranscript.isNotBlank() -> "\"$partialTranscript\""
+                                    voiceFeedbackError != null -> voiceFeedbackError.orEmpty()
+                                    isSpeaking -> latestLiveThought
+                                    isAlwaysListening && (
+                                        !voiceAvailable ||
+                                            voiceStatus.startsWith("Hearing") ||
+                                            voiceStatus.startsWith("Thinking") ||
+                                            voiceStatus.startsWith("Heard:") ||
+                                            voiceStatus.startsWith("Mic ") ||
+                                            voiceStatus.startsWith("Tap mic") ||
+                                            voiceStatus.startsWith("Voice waiting")
+                                        ) -> voiceStatus
+                                    else -> latestLiveThought
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (activeYouTubeUrl != null) {
+                                Text(
+                                    text = if (activeMediaKind == "SONG") "SONG ON" else "VIDEO ON",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = AmberTarget,
+                                )
+                            } else if (isAlwaysListening && !voiceAvailable) {
+                                Text(
+                                    text = "VOICE POPUP",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = AmberTarget,
+                                )
+                            } else if (isAlwaysListening) {
+                                Text(
+                                    text = if (isListening && audioLevel > 0.18f) "HEARING" else "MIC ON",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = if (isListening && audioLevel > 0.18f) CyanPulse else EmeraldBull,
+                                )
+                            }
+                        }
+                        if (isAlwaysListening && !isSpeaking && voiceAvailable) {
+                            LinearProgressIndicator(
+                                progress = { audioLevel.coerceIn(0f, 1f) },
+                                color = if (audioLevel > 0.18f) CyanPulse else EmeraldBull.copy(alpha = 0.65f),
+                                trackColor = Color.Transparent,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(2.dp)
+                                    .testTag("mic_audio_level_bar"),
                             )
                         }
                     }
@@ -685,32 +794,51 @@ fun TerminalScreen(
                         )
                     }
 
-                    FilledTonalIconButton(
-                        onClick = {
-                            if (isAlwaysListening) {
-                                viewModel.toggleAlwaysListening()
-                            } else {
-                                val granted = ContextCompat.checkSelfPermission(
-                                    context,
-                                    Manifest.permission.RECORD_AUDIO,
-                                ) == PackageManager.PERMISSION_GRANTED
-                                if (granted) {
-                                    viewModel.toggleAlwaysListening()
-                                    activateAlwaysOn()
-                                } else {
-                                    recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                }
-                            }
-                        },
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.secondaryContainer,
                         modifier = Modifier
                             .size(48.dp)
+                            .clip(CircleShape)
+                            .combinedClickable(
+                                onClick = {
+                                    if (isAlwaysListening && !voiceAvailable) {
+                                        launchSystemVoicePrompt()
+                                    } else if (isAlwaysListening) {
+                                        viewModel.toggleAlwaysListening()
+                                    } else {
+                                        val granted = ContextCompat.checkSelfPermission(
+                                            context,
+                                            Manifest.permission.RECORD_AUDIO,
+                                        ) == PackageManager.PERMISSION_GRANTED
+                                        if (granted) {
+                                            viewModel.toggleAlwaysListening()
+                                            activateAlwaysOn()
+                                            viewModel.restartVoiceListeningNow()
+                                        } else {
+                                            recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        }
+                                    }
+                                },
+                                onLongClick = { launchSystemVoicePrompt() },
+                            )
                             .testTag("voice_mic_button"),
                     ) {
-                        Icon(
-                            imageVector = if (isAlwaysListening) Icons.Default.Mic else Icons.Default.MicOff,
-                            contentDescription = if (isAlwaysListening) "Always-on mic is ON — tap to switch off" else "Mic is OFF — tap to switch on",
-                            tint = if (isAlwaysListening) EmeraldBull else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = if (isAlwaysListening) Icons.Default.Mic else Icons.Default.MicOff,
+                                contentDescription = if (isAlwaysListening) {
+                                    "Always-on mic is ON — tap to switch off or hold for system voice"
+                                } else {
+                                    "Mic is OFF — tap to switch on or hold for system voice"
+                                },
+                                tint = when {
+                                    !voiceAvailable && isAlwaysListening -> AmberTarget
+                                    isAlwaysListening -> EmeraldBull
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        }
                     }
 
                     FilledTonalIconButton(

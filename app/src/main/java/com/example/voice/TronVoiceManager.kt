@@ -19,6 +19,7 @@ import java.util.Locale
 import java.util.UUID
 
 private const val TAG = "TronVoiceManager"
+private const val MAX_SPEAK_WATCHDOG_MS = 22_000L
 
 class TronVoiceManager(private val appContext: Context) {
 
@@ -39,6 +40,9 @@ class TronVoiceManager(private val appContext: Context) {
     private val _isListening = MutableStateFlow(false)
     val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
 
+    private val _audioLevel = MutableStateFlow(0f)
+    val audioLevel: StateFlow<Float> = _audioLevel.asStateFlow()
+
     private val _partialTranscript = MutableStateFlow("")
     val partialTranscript: StateFlow<String> = _partialTranscript.asStateFlow()
 
@@ -48,18 +52,33 @@ class TronVoiceManager(private val appContext: Context) {
     private val _activeVoiceName = MutableStateFlow("David (Male)")
     val activeVoiceName: StateFlow<String> = _activeVoiceName.asStateFlow()
 
+    private val _voiceStatus = MutableStateFlow("Starting mic...")
+    val voiceStatus: StateFlow<String> = _voiceStatus.asStateFlow()
+
     private var tts: TextToSpeech? = null
     private var recognizer: SpeechRecognizer? = null
     private var pendingSpeech: String? = null
     private var isReleased = false
     private var hasPermission = false
+    private var isAppInForeground = true
+    private var isSessionActive = false
     private var consecutiveHardErrors = 0
+    private var useExplicitLanguage = true
 
     private var onCommandCallback: ((String) -> Unit)? = null
     private var onFatalErrorCallback: ((String) -> Unit)? = null
 
+    // Watchdog guarantees _isSpeaking never deadlocks the microphone if a TTS engine drops onDone
+    private val speakWatchdogRunnable = Runnable {
+        if (_isSpeaking.value) {
+            Log.w(TAG, "TTS watchdog released stuck speaking flag; resuming mic.")
+            _isSpeaking.value = false
+            scheduleRestartIfAlwaysOn(350L)
+        }
+    }
+
     private val restartRunnable = Runnable {
-        if (!isReleased && _isAlwaysListening.value && hasPermission && !_isSpeaking.value) {
+        if (canListenNow() && !isSessionActive) {
             startSingleListenSession()
         }
     }
@@ -67,6 +86,9 @@ class TronVoiceManager(private val appContext: Context) {
     init {
         initTts()
     }
+
+    private fun canListenNow(): Boolean =
+        !isReleased && isAppInForeground && _isAlwaysListening.value && hasPermission && _voiceAvailable.value && !_isSpeaking.value
 
     private fun initTts() {
         runCatching {
@@ -80,24 +102,25 @@ class TronVoiceManager(private val appContext: Context) {
                     engine?.setPitch(0.84f)
                     engine?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                         override fun onStart(utteranceId: String?) {
-                            _isSpeaking.value = true
-                            mainHandler.post { pauseRecognizerForSpeech() }
+                            mainHandler.post {
+                                _isSpeaking.value = true
+                                pauseRecognizerForSpeech()
+                                mainHandler.removeCallbacks(speakWatchdogRunnable)
+                                mainHandler.postDelayed(speakWatchdogRunnable, MAX_SPEAK_WATCHDOG_MS)
+                            }
                         }
 
                         override fun onDone(utteranceId: String?) {
-                            _isSpeaking.value = false
-                            scheduleRestartIfAlwaysOn(450L)
+                            mainHandler.post { finishSpeakingAndResume(450L) }
                         }
 
                         @Deprecated("Deprecated in Java")
                         override fun onError(utteranceId: String?) {
-                            _isSpeaking.value = false
-                            scheduleRestartIfAlwaysOn(550L)
+                            mainHandler.post { finishSpeakingAndResume(500L) }
                         }
 
                         override fun onError(utteranceId: String?, errorCode: Int) {
-                            _isSpeaking.value = false
-                            scheduleRestartIfAlwaysOn(550L)
+                            mainHandler.post { finishSpeakingAndResume(500L) }
                         }
                     })
                     _isTtsReady.value = true
@@ -115,6 +138,13 @@ class TronVoiceManager(private val appContext: Context) {
         }
     }
 
+    private fun finishSpeakingAndResume(delayMs: Long) {
+        mainHandler.removeCallbacks(speakWatchdogRunnable)
+        _isSpeaking.value = false
+        _voiceStatus.value = if (_isAlwaysListening.value && hasPermission) "Listening..." else "Mic paused"
+        scheduleRestartIfAlwaysOn(delayMs)
+    }
+
     private fun selectMaleDavidVoice(engine: TextToSpeech) {
         runCatching {
             engine.language = Locale.US
@@ -124,7 +154,6 @@ class TronVoiceManager(private val appContext: Context) {
                 return
             }
 
-            // 1. Exact/substring match for "David"
             val exactDavid = voices.firstOrNull { v ->
                 val name = v.name.lowercase(Locale.US)
                 name.contains("david") && v.locale.language.equals("en", ignoreCase = true)
@@ -132,7 +161,6 @@ class TronVoiceManager(private val appContext: Context) {
                 v.name.lowercase(Locale.US).contains("david")
             }
 
-            // 2. Fallback to well-known Android English male TTS voices (avoiding female tags)
             val maleTokens = listOf("male", "-tpd", "-iom", "-iol", "-iob", "-sfg", "-tpc", "-enr", "rjs", "en-us-x-tpd", "en-us-x-iom")
             val knownMale = exactDavid ?: voices.firstOrNull { v ->
                 val name = v.name.lowercase(Locale.US)
@@ -151,11 +179,24 @@ class TronVoiceManager(private val appContext: Context) {
                 Log.i(TAG, "Selected male TTS voice: ${knownMale.name}")
             } else {
                 _activeVoiceName.value = "David (Tuned Male)"
-                Log.i(TAG, "No named David voice installed; using male-tuned pitch on default voice.")
             }
         }.onFailure {
             _activeVoiceName.value = "David (Male)"
-            Log.w(TAG, "Voice selection skipped: ${it.message}")
+        }
+    }
+
+    fun onForegroundChanged(inForeground: Boolean) {
+        mainHandler.post {
+            isAppInForeground = inForeground
+            if (inForeground) {
+                consecutiveHardErrors = 0
+                if (canListenNow() && !isSessionActive) {
+                    scheduleRestartIfAlwaysOn(300L)
+                }
+            } else {
+                mainHandler.removeCallbacks(restartRunnable)
+                destroyRecognizer()
+            }
         }
     }
 
@@ -164,34 +205,59 @@ class TronVoiceManager(private val appContext: Context) {
         onFinalCommand: (String) -> Unit,
         onFatalError: (String) -> Unit,
     ) {
-        hasPermission = permissionGranted
-        onCommandCallback = onFinalCommand
-        onFatalErrorCallback = onFatalError
+        mainHandler.post {
+            hasPermission = permissionGranted
+            onCommandCallback = onFinalCommand
+            onFatalErrorCallback = onFatalError
 
-        val available = SpeechRecognizer.isRecognitionAvailable(appContext)
-        _voiceAvailable.value = available
-        if (!available) {
-            if (permissionGranted) {
-                onFatalError("Hands-free voice recognizer is not installed on this device.")
+            val available = runCatching { SpeechRecognizer.isRecognitionAvailable(appContext) }.getOrDefault(false)
+            _voiceAvailable.value = available
+            if (!available) {
+                _voiceStatus.value = "Tap mic to use System Voice"
+                if (permissionGranted) {
+                    onFatalError("Background voice service unavailable. Tap the mic icon to speak using Android Voice.")
+                }
+                return@post
             }
-            return
-        }
 
-        if (_isAlwaysListening.value && hasPermission && !_isSpeaking.value) {
-            scheduleRestartIfAlwaysOn(250L)
+            if (!permissionGranted) {
+                _voiceStatus.value = "Mic permission required"
+                return@post
+            }
+
+            consecutiveHardErrors = 0
+            if (canListenNow() && !isSessionActive) {
+                scheduleRestartIfAlwaysOn(200L)
+            }
         }
     }
 
     fun setAlwaysListening(enabled: Boolean) {
-        _isAlwaysListening.value = enabled
-        mainHandler.removeCallbacks(restartRunnable)
-        if (enabled) {
-            consecutiveHardErrors = 0
-            if (hasPermission && !_isSpeaking.value) {
-                scheduleRestartIfAlwaysOn(200L)
+        mainHandler.post {
+            _isAlwaysListening.value = enabled
+            mainHandler.removeCallbacks(restartRunnable)
+            if (enabled) {
+                consecutiveHardErrors = 0
+                _voiceStatus.value = if (hasPermission) "Listening..." else "Mic permission required"
+                if (canListenNow()) {
+                    scheduleRestartIfAlwaysOn(200L)
+                }
+            } else {
+                _voiceStatus.value = "Mic OFF"
+                destroyRecognizer()
             }
-        } else {
-            destroyRecognizer()
+        }
+    }
+
+    fun forceRestartListeningNow() {
+        mainHandler.post {
+            mainHandler.removeCallbacks(speakWatchdogRunnable)
+            _isSpeaking.value = false
+            consecutiveHardErrors = 0
+            isSessionActive = false
+            if (canListenNow()) {
+                startSingleListenSession()
+            }
         }
     }
 
@@ -222,160 +288,240 @@ class TronVoiceManager(private val appContext: Context) {
         runCatching {
             val mode = if (flush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
             val id = "tron_${UUID.randomUUID()}"
+            val engine = tts
+            if (engine == null) {
+                finishSpeakingAndResume(300L)
+                return
+            }
             _isSpeaking.value = true
-            tts?.speak(text, mode, null, id)
+            _voiceStatus.value = "David speaking..."
+            mainHandler.removeCallbacks(speakWatchdogRunnable)
+            mainHandler.postDelayed(speakWatchdogRunnable, MAX_SPEAK_WATCHDOG_MS)
+            val result = engine.speak(text, mode, null, id)
+            if (result != TextToSpeech.SUCCESS) {
+                Log.w(TAG, "tts.speak() returned error=$result; releasing mic.")
+                finishSpeakingAndResume(350L)
+            }
         }.onFailure {
             Log.w(TAG, "TTS speak failed: ${it.message}")
-            _isSpeaking.value = false
-            scheduleRestartIfAlwaysOn(450L)
+            finishSpeakingAndResume(350L)
         }
     }
 
     fun stopSpeaking() {
-        runCatching { tts?.stop() }
-        _isSpeaking.value = false
-        scheduleRestartIfAlwaysOn(350L)
+        mainHandler.post {
+            runCatching { tts?.stop() }
+            finishSpeakingAndResume(350L)
+        }
     }
 
     private fun pauseRecognizerForSpeech() {
         mainHandler.removeCallbacks(restartRunnable)
-        destroyRecognizer()
+        // Cancel current listen session cleanly without killing TTS or churning objects
+        isSessionActive = false
+        _isListening.value = false
+        _audioLevel.value = 0f
+        _partialTranscript.value = ""
+        runCatching { recognizer?.cancel() }
     }
 
     private fun scheduleRestartIfAlwaysOn(delayMs: Long) {
         if (isReleased) return
         mainHandler.removeCallbacks(restartRunnable)
-        if (_isAlwaysListening.value && hasPermission && _voiceAvailable.value && !_isSpeaking.value) {
+        if (canListenNow()) {
             mainHandler.postDelayed(restartRunnable, delayMs)
         }
     }
 
+    private fun ensureRecognizer(): SpeechRecognizer? {
+        recognizer?.let { return it }
+        return runCatching {
+            val sr = SpeechRecognizer.createSpeechRecognizer(appContext)
+            sr.setRecognitionListener(listener)
+            recognizer = sr
+            sr
+        }.onFailure {
+            Log.e(TAG, "Failed to create SpeechRecognizer: ${it.message}")
+        }.getOrNull()
+    }
+
+    private val listener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {
+            isSessionActive = true
+            _isListening.value = true
+            _voiceStatus.value = "Listening..."
+            Log.d(TAG, "onReadyForSpeech")
+        }
+
+        override fun onBeginningOfSpeech() {
+            isSessionActive = true
+            _isListening.value = true
+            consecutiveHardErrors = 0
+            _voiceStatus.value = "Hearing you..."
+            Log.d(TAG, "onBeginningOfSpeech")
+        }
+
+        override fun onRmsChanged(rmsdB: Float) {
+            // Normalize typical speech dB (-2..12) to 0..1 for subtle live UI feedback
+            val norm = ((rmsdB + 2f) / 14f).coerceIn(0f, 1f)
+            _audioLevel.value = norm
+        }
+
+        override fun onBufferReceived(buffer: ByteArray?) = Unit
+
+        override fun onEndOfSpeech() {
+            _isListening.value = false
+            _audioLevel.value = 0f
+            _voiceStatus.value = "Thinking..."
+        }
+
+        override fun onError(error: Int) {
+            isSessionActive = false
+            _isListening.value = false
+            _audioLevel.value = 0f
+            _partialTranscript.value = ""
+            Log.d(TAG, "SpeechRecognizer onError=$error")
+
+            when (error) {
+                SpeechRecognizer.ERROR_NO_MATCH,
+                SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
+                -> {
+                    // Normal silence in always-on mode — quietly re-arm with zero popup
+                    _voiceStatus.value = "Listening..."
+                    scheduleRestartIfAlwaysOn(350L)
+                }
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+                    // Recreate after a gentle pause if the engine became busy
+                    destroyRecognizer()
+                    scheduleRestartIfAlwaysOn(1_400L)
+                }
+                SpeechRecognizer.ERROR_CLIENT -> {
+                    consecutiveHardErrors++
+                    destroyRecognizer()
+                    if (consecutiveHardErrors >= 4) {
+                        _voiceStatus.value = "Tap mic to speak (System Voice)"
+                        onFatalErrorCallback?.invoke("Background mic was blocked by the system. Tap the mic button to speak.")
+                    }
+                    scheduleRestartIfAlwaysOn(1_800L)
+                }
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                    hasPermission = false
+                    _isAlwaysListening.value = false
+                    _voiceStatus.value = "Mic permission required"
+                    onFatalErrorCallback?.invoke("Allow Microphone permission so Tron AI can hear you.")
+                }
+                SpeechRecognizer.ERROR_AUDIO -> {
+                    consecutiveHardErrors++
+                    destroyRecognizer()
+                    _voiceStatus.value = if (consecutiveHardErrors >= 3) "Mic busy — tap to speak" else "Listening..."
+                    scheduleRestartIfAlwaysOn(1_500L * consecutiveHardErrors.coerceAtMost(3))
+                }
+                SpeechRecognizer.ERROR_NETWORK,
+                SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
+                -> {
+                    consecutiveHardErrors++
+                    _voiceStatus.value = "Voice waiting for network..."
+                    scheduleRestartIfAlwaysOn(2_000L * consecutiveHardErrors.coerceAtMost(3))
+                }
+                12, 13 -> {
+                    // ERROR_LANGUAGE_NOT_SUPPORTED (12) / ERROR_LANGUAGE_UNAVAILABLE (13) on API 31+
+                    useExplicitLanguage = false
+                    _voiceStatus.value = "Listening (default language)..."
+                    destroyRecognizer()
+                    scheduleRestartIfAlwaysOn(600L)
+                }
+                else -> {
+                    destroyRecognizer()
+                    scheduleRestartIfAlwaysOn(1_500L)
+                }
+            }
+        }
+
+        override fun onResults(results: Bundle?) {
+            isSessionActive = false
+            _isListening.value = false
+            _audioLevel.value = 0f
+            consecutiveHardErrors = 0
+            val spoken = results
+                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                ?.firstOrNull()
+                ?.trim()
+                .orEmpty()
+            _partialTranscript.value = ""
+            Log.d(TAG, "onResults: \"$spoken\"")
+            if (spoken.isNotBlank()) {
+                _voiceStatus.value = "Heard: \"$spoken\""
+                onCommandCallback?.invoke(spoken)
+            } else {
+                _voiceStatus.value = "Listening..."
+            }
+            scheduleRestartIfAlwaysOn(600L)
+        }
+
+        override fun onPartialResults(partialResults: Bundle?) {
+            val partial = partialResults
+                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                ?.firstOrNull()
+                ?.trim()
+                .orEmpty()
+            if (partial.isNotBlank()) {
+                _partialTranscript.value = partial
+            }
+        }
+
+        override fun onEvent(eventType: Int, params: Bundle?) = Unit
+    }
+
     private fun startSingleListenSession() {
-        if (isReleased || !_isAlwaysListening.value || !hasPermission || _isSpeaking.value) return
-        if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
-            _voiceAvailable.value = false
+        if (!canListenNow() || isSessionActive) return
+        val sr = ensureRecognizer() ?: run {
+            _voiceStatus.value = "Tap mic to speak"
+            scheduleRestartIfAlwaysOn(2_500L)
             return
         }
 
-        destroyRecognizer()
         _partialTranscript.value = ""
 
         runCatching {
-            val sr = SpeechRecognizer.createSpeechRecognizer(appContext)
-            recognizer = sr
-            sr.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {
-                    _isListening.value = true
-                }
-
-                override fun onBeginningOfSpeech() {
-                    _isListening.value = true
-                    consecutiveHardErrors = 0
-                }
-
-                override fun onRmsChanged(rmsdB: Float) = Unit
-                override fun onBufferReceived(buffer: ByteArray?) = Unit
-
-                override fun onEndOfSpeech() {
-                    _isListening.value = false
-                }
-
-                override fun onError(error: Int) {
-                    _isListening.value = false
-                    _partialTranscript.value = ""
-
-                    // Silently retry during ambient silence or transient busy states so the user
-                    // never sees annoying "unable to catch sound" popups in always-on mode.
-                    when (error) {
-                        SpeechRecognizer.ERROR_NO_MATCH,
-                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
-                        -> {
-                            scheduleRestartIfAlwaysOn(400L)
-                        }
-                        SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
-                        SpeechRecognizer.ERROR_CLIENT,
-                        -> {
-                            scheduleRestartIfAlwaysOn(1_100L)
-                        }
-                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
-                            hasPermission = false
-                            _isAlwaysListening.value = false
-                            onFatalErrorCallback?.invoke("Microphone permission needed for always-on listening.")
-                        }
-                        SpeechRecognizer.ERROR_NETWORK,
-                        SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
-                        SpeechRecognizer.ERROR_AUDIO,
-                        -> {
-                            consecutiveHardErrors++
-                            val backoff = (1_500L * consecutiveHardErrors.coerceAtMost(4))
-                            scheduleRestartIfAlwaysOn(backoff)
-                        }
-                        else -> {
-                            scheduleRestartIfAlwaysOn(1_400L)
-                        }
-                    }
-                }
-
-                override fun onResults(results: Bundle?) {
-                    _isListening.value = false
-                    consecutiveHardErrors = 0
-                    val spoken = results
-                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull()
-                        ?.trim()
-                        .orEmpty()
-                    _partialTranscript.value = ""
-                    if (spoken.isNotBlank()) {
-                        onCommandCallback?.invoke(spoken)
-                    }
-                    // Quietly keep listening after handling speech
-                    scheduleRestartIfAlwaysOn(700L)
-                }
-
-                override fun onPartialResults(partialResults: Bundle?) {
-                    val partial = partialResults
-                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull()
-                        ?.trim()
-                        .orEmpty()
-                    if (partial.isNotBlank()) {
-                        _partialTranscript.value = partial
-                    }
-                }
-
-                override fun onEvent(eventType: Int, params: Bundle?) = Unit
-            })
-
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.US.toLanguageTag())
+                if (useExplicitLanguage) {
+                    // Use user's actual device locale so accents and downloaded voice packs match cleanly
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+                }
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
                 putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
             }
             sr.startListening(intent)
+            isSessionActive = true
             _isListening.value = true
+            _voiceStatus.value = "Listening..."
         }.onFailure {
+            Log.w(TAG, "startListening failed: ${it.message}")
+            isSessionActive = false
             _isListening.value = false
-            scheduleRestartIfAlwaysOn(2_000L)
+            destroyRecognizer()
+            scheduleRestartIfAlwaysOn(1_800L)
         }
     }
 
     private fun destroyRecognizer() {
+        isSessionActive = false
         runCatching {
             recognizer?.cancel()
             recognizer?.destroy()
         }
         recognizer = null
         _isListening.value = false
+        _audioLevel.value = 0f
         _partialTranscript.value = ""
     }
 
     fun release() {
         isReleased = true
         mainHandler.removeCallbacks(restartRunnable)
+        mainHandler.removeCallbacks(speakWatchdogRunnable)
         destroyRecognizer()
         runCatching { tts?.stop() }
         runCatching { tts?.shutdown() }

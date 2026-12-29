@@ -84,9 +84,11 @@ class TronViewModel(application: Application) : AndroidViewModel(application) {
     val isMuted: StateFlow<Boolean> = voiceManager.isMuted
     val isAlwaysListening: StateFlow<Boolean> = voiceManager.isAlwaysListening
     val isListening: StateFlow<Boolean> = voiceManager.isListening
+    val audioLevel: StateFlow<Float> = voiceManager.audioLevel
     val partialTranscript: StateFlow<String> = voiceManager.partialTranscript
     val voiceAvailable: StateFlow<Boolean> = voiceManager.voiceAvailable
     val activeVoiceName: StateFlow<String> = voiceManager.activeVoiceName
+    val voiceStatus: StateFlow<String> = voiceManager.voiceStatus
 
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
@@ -260,6 +262,14 @@ class TronViewModel(application: Application) : AndroidViewModel(application) {
     fun setAlwaysListening(enabled: Boolean) {
         voiceManager.setAlwaysListening(enabled)
         prefs.edit().putBoolean("always_on_mic", enabled).apply()
+    }
+
+    fun onAppForegroundChanged(inForeground: Boolean) {
+        voiceManager.onForegroundChanged(inForeground)
+    }
+
+    fun restartVoiceListeningNow() {
+        voiceManager.forceRestartListeningNow()
     }
 
     fun toggleVoiceMute() {
