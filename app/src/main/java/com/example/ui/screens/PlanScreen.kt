@@ -150,9 +150,9 @@ fun PlanScreen(
                                 )
                                 Text(
                                     text = if (bossOn) {
-                                        "All commands run autonomously with zero prompts until turned off."
+                                        "Tracking the graph, auto-boosting accuracy, clicking controls & placing qualifying trades hands-free."
                                     } else {
-                                        "Allow all browser & trade commands without boss confirmation."
+                                        "Auto-boosts accuracy, tracks the chart & runs all browser/trade actions without confirmation."
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -238,25 +238,46 @@ fun PlanScreen(
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
                                 text = "MIN AI CONFIDENCE TO AUTO-TRADE",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            Text(
-                                text = "${session.autoPlaceThresholdConfidence}%",
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                color = CyanPulse,
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (session.accuracyBoostActive) {
+                                    Surface(
+                                        color = AmberContainer,
+                                        shape = RoundedCornerShape(6.dp),
+                                        border = BorderStroke(1.dp, AmberTarget.copy(alpha = 0.7f)),
+                                        modifier = Modifier.testTag("accuracy_boost_badge"),
+                                    ) {
+                                        Text(
+                                            text = "AUTO-BOOSTED",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                            color = AmberTarget,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = "${session.autoPlaceThresholdConfidence}%",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = if (session.accuracyBoostActive) AmberTarget else CyanPulse,
+                                )
+                            }
                         }
                         Slider(
                             value = session.autoPlaceThresholdConfidence.toFloat(),
                             onValueChange = { viewModel.setAutoPlaceConfidence(it.toInt()) },
                             valueRange = 55f..95f,
                             colors = SliderDefaults.colors(
-                                thumbColor = CyanPulse,
-                                activeTrackColor = CyanPulse,
+                                thumbColor = if (session.accuracyBoostActive) AmberTarget else CyanPulse,
+                                activeTrackColor = if (session.accuracyBoostActive) AmberTarget else CyanPulse,
                             ),
                         )
                     }
@@ -574,7 +595,7 @@ fun PlanScreen(
                         )
                     }
                     Text(
-                        text = "In Boss Out Mode, Tron AI gets full permission to click controls, scroll, analyze, ready, place, and close orders inside Exness with zero confirmation popups until you turn it off or the trading timer stops.",
+                        text = "In Boss Out Mode, Tron AI immediately boosts its accuracy bar (to 85%+ with strict SL/TP checks), tracks the live graph, opens the Web Terminal if needed, clicks safe controls, and places/closes qualifying orders inside Exness with zero confirmation popups until you turn it off or the timer ends.",
                         style = MaterialTheme.typography.bodyMedium,
                     )
                     Text(

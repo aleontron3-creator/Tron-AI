@@ -113,6 +113,10 @@ private fun TronAiApp(viewModel: TronViewModel = viewModel()) {
         }
     }
 
+    LaunchedEffect(activeTab) {
+        viewModel.setActiveTab(activeTab.label)
+    }
+
     // Back button returns to Terminal from secondary tabs, or navigates Exness browser history.
     BackHandler(enabled = activeTab != TronTab.TERMINAL || browserState.canGoBack) {
         if (activeTab != TronTab.TERMINAL) {

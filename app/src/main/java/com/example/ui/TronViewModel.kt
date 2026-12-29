@@ -151,6 +151,11 @@ class TronViewModel(application: Application) : AndroidViewModel(application) {
     private val _actionLog = MutableStateFlow<List<String>>(emptyList())
     val actionLog: StateFlow<List<String>> = _actionLog.asStateFlow()
 
+    private val _activeTabLabel = MutableStateFlow("Terminal")
+    fun setActiveTab(label: String) {
+        _activeTabLabel.value = label
+    }
+
     init {
         // Restore last Exness URL so the user returns right to their logged-in terminal
         prefs.getString("last_exness_url", null)?.takeIf { it.isNotBlank() }?.let { savedUrl ->
@@ -536,12 +541,32 @@ class TronViewModel(application: Application) : AndroidViewModel(application) {
     private fun buildCurrentPageContext(): String {
         val bState = webController.state.value
         val live = webController.liveTerminal.value
+        val session = _sessionState.value
         val recentTrades = orders.value.take(6)
+        val openTradesCount = orders.value.count { it.status == "OPEN" }
         val recentReport = reports.value.firstOrNull()
+        val modeLabel = when {
+            session.bossOutEnabled -> "BOSS OUT AUTONOMOUS MODE (Accuracy Boost ${if (session.accuracyBoostActive) "ON" else "OFF"})"
+            _instantExecutionArmed.value -> "INSTANT ARMED (Direct Execution)"
+            else -> "PROTECTED CONFIRM (1-tap confirmation)"
+        }
         return buildString {
+            appendLine("Active app tab: ${_activeTabLabel.value}")
+            appendLine("Execution mode: $modeLabel")
+            appendLine("Risk & automation: maxLotCap=${_maxLotCap.value}, bossOutLotSize=${session.bossOutLotSize}, autoScanIntervalMin=${session.autoScanIntervalMinutes}, minConfidenceThreshold=${session.autoPlaceThresholdConfidence}%${session.previousConfidenceThreshold?.let { " (boosted from ${it}%)" } ?: ""}")
+            appendLine("Session timer: active=${session.isActive}, remaining=${if (session.isActive) session.formatRemaining() else "Stopped"}, closeAllOnEnd=${session.closeAllOnTimerEnd}, cyclesCompleted=${session.cyclesCompleted}")
+            session.lastCycleMessage?.let { appendLine("Last cycle status: $it") }
+            appendLine("Voice & companion: mic=${if (voiceManager.isAlwaysListening.value) "ON" else "OFF"}, muted=${voiceManager.isMuted.value}, continuousThinking=${_isContinuousThinking.value}, activeMedia=${_activeYouTubeTitle.value ?: "None"}")
+            appendLine("Local records: $openTradesCount open / ${orders.value.size} total orders, ${strategies.value.size} saved strategies, ${reports.value.size} saved reports")
             appendLine("URL: ${bState.currentUrl}")
             appendLine("Page title: ${bState.pageTitle}")
             appendLine("Clickable controls scanned: ${bState.lastElements.size}")
+            if (bState.lastElements.isNotEmpty()) {
+                appendLine("Top scanned controls:")
+                bState.lastElements.take(12).forEach { el ->
+                    appendLine("- [idx=${el.index}] \"${el.label}\" (sensitive=${el.isSensitive})")
+                }
+            }
             if (live.symbol.isNotBlank()) appendLine("Active symbol: ${live.symbol}")
             if (live.accountMode != "Unknown") appendLine("Account mode: ${live.accountMode}")
             if (live.sellPrice != null || live.buyPrice != null) {
@@ -559,6 +584,11 @@ class TronViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (recentReport != null) {
                 appendLine("Latest saved report: ${recentReport.symbol} ${recentReport.bias} (${recentReport.confidence}%) - ${recentReport.chartPattern}")
+            }
+            val recentLogs = _actionLog.value.take(5)
+            if (recentLogs.isNotEmpty()) {
+                appendLine("Recent app actions:")
+                recentLogs.forEach { appendLine("- $it") }
             }
             appendLine("Total remembered chat messages: ${_chatMessages.value.size}")
         }
@@ -583,7 +613,7 @@ class TronViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setAutoScanInterval(minutes: Int) {
         _sessionState.value = _sessionState.value.copy(autoScanIntervalMinutes = minutes)
-        if (_sessionState.value.bossOutEnabled && _sessionState.value.isActive) {
+        if (_sessionState.value.bossOutEnabled) {
             restartBossAutoCycleIfNeeded()
         }
     }
@@ -594,8 +624,10 @@ class TronViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setAutoPlaceConfidence(minConfidence: Int) {
+        val clamped = minConfidence.coerceIn(50, 99)
         _sessionState.value = _sessionState.value.copy(
-            autoPlaceThresholdConfidence = minConfidence.coerceIn(50, 99),
+            autoPlaceThresholdConfidence = clamped,
+            accuracyBoostActive = _sessionState.value.bossOutEnabled && clamped >= 85,
         )
     }
 
@@ -626,11 +658,16 @@ class TronViewModel(application: Application) : AndroidViewModel(application) {
         bossAutoCycleJob?.cancel()
         bossAutoCycleJob = null
 
-        val shouldClose = triggerAutoClose && _sessionState.value.closeAllOnTimerEnd
-        _sessionState.value = _sessionState.value.copy(
+        val current = _sessionState.value
+        val shouldClose = triggerAutoClose && current.closeAllOnTimerEnd
+        val restoredThreshold = current.previousConfidenceThreshold ?: current.autoPlaceThresholdConfidence
+        _sessionState.value = current.copy(
             isActive = false,
             remainingMillis = 0L,
             bossOutEnabled = false,
+            autoPlaceThresholdConfidence = restoredThreshold,
+            accuracyBoostActive = false,
+            previousConfidenceThreshold = null,
             lastCycleMessage = reason,
         )
         _instantExecutionArmed.value = false
@@ -642,26 +679,61 @@ class TronViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun setBossOutMode(enabled: Boolean) {
+    fun setBossOutMode(enabled: Boolean, announce: Boolean = true) {
+        val current = _sessionState.value
         if (enabled) {
-            _sessionState.value = _sessionState.value.copy(
+            val prevThreshold = current.previousConfidenceThreshold ?: current.autoPlaceThresholdConfidence
+            val boostedThreshold = maxOf(prevThreshold + 7, 85).coerceAtMost(95)
+            val nextInterval = if (current.autoScanIntervalMinutes <= 0) 1 else current.autoScanIntervalMinutes
+
+            _sessionState.value = current.copy(
                 bossOutEnabled = true,
-                lastCycleMessage = "Boss Out ON — Tron AI has full autonomous permission until turned off or timer ends.",
+                autoPlaceThresholdConfidence = boostedThreshold,
+                accuracyBoostActive = true,
+                previousConfidenceThreshold = prevThreshold,
+                autoScanIntervalMinutes = nextInterval,
+                lastCycleMessage = "Boss Out ON — Accuracy auto-boosted to ${boostedThreshold}% (from ${prevThreshold}%). Scanning every ${nextInterval}m & taking over now...",
             )
             _instantExecutionArmed.value = true
-            logAction("BOSS OUT MODE ACTIVATED (all commands auto-authorized)")
-            _toastMessage.value = "Boss Out Mode ON — zero prompts until turned off."
+            logAction("BOSS OUT MODE ACTIVATED — Accuracy boosted ${prevThreshold}% -> ${boostedThreshold}%, interval ${nextInterval}m")
+            _toastMessage.value = "Boss Out ON — Accuracy boosted to ${boostedThreshold}%. Taking over!"
+
+            if (announce) {
+                val takeoverMsg = "Got it, Boss! Since you're out, I'll track the graph, calculate high-probability entries with SL and TP, and automatically boost my accuracy bar from ${prevThreshold}% to ${boostedThreshold}% since you're not here to approve my executions. Scanning your terminal now!"
+                _latestLiveThought.value = takeoverMsg
+                appendAssistantMessage(
+                    text = takeoverMsg,
+                    commandBadge = "BOSS OUT • ${boostedThreshold}%",
+                    category = "AI",
+                )
+                voiceManager.speak(takeoverMsg, flush = true)
+            }
             restartBossAutoCycleIfNeeded()
         } else {
             bossAutoCycleJob?.cancel()
             bossAutoCycleJob = null
-            _sessionState.value = _sessionState.value.copy(
+            val restoredThreshold = current.previousConfidenceThreshold ?: current.autoPlaceThresholdConfidence
+            _sessionState.value = current.copy(
                 bossOutEnabled = false,
-                lastCycleMessage = "Boss Out OFF — Protected Confirm Mode restored.",
+                autoPlaceThresholdConfidence = restoredThreshold,
+                accuracyBoostActive = false,
+                previousConfidenceThreshold = null,
+                lastCycleMessage = "Boss Out OFF — Protected Confirm Mode restored (${restoredThreshold}% threshold).",
             )
             _instantExecutionArmed.value = false
-            logAction("Boss Out Mode turned OFF")
-            _toastMessage.value = "Boss Out OFF. Back to Protected Confirm Mode."
+            logAction("Boss Out Mode turned OFF (threshold restored to ${restoredThreshold}%)")
+            _toastMessage.value = "Boss Out OFF. Back to Protected Confirm Mode (${restoredThreshold}%)."
+
+            if (announce) {
+                val backMsg = "Welcome back, Boss. Boss Out is off — I'm back in Protected Confirm Mode with your ${restoredThreshold}% accuracy threshold."
+                _latestLiveThought.value = backMsg
+                appendAssistantMessage(
+                    text = backMsg,
+                    commandBadge = "PROTECTED MODE",
+                    category = "CHAT",
+                )
+                voiceManager.speak(backMsg, flush = true)
+            }
         }
     }
 
@@ -690,13 +762,13 @@ class TronViewModel(application: Application) : AndroidViewModel(application) {
     private fun restartBossAutoCycleIfNeeded() {
         bossAutoCycleJob?.cancel()
         val snap = _sessionState.value
-        val intervalMin = snap.autoScanIntervalMinutes
-        if (!snap.bossOutEnabled || intervalMin <= 0) return
+        val intervalMin = snap.autoScanIntervalMinutes.coerceAtLeast(1)
+        if (!snap.bossOutEnabled) return
 
         bossAutoCycleJob = viewModelScope.launch {
             while (_sessionState.value.bossOutEnabled) {
                 runBossAutoCycleStep()
-                val sleepMs = intervalMin * 60_000L
+                val sleepMs = _sessionState.value.autoScanIntervalMinutes.coerceAtLeast(1) * 60_000L
                 delay(sleepMs)
             }
         }
@@ -704,10 +776,17 @@ class TronViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun runBossAutoCycleStep() {
         try {
+            val live = webController.readLiveTerminalState()
             val snapshot = webController.capturePageSnapshot()
+            val isOnTradingTerminal = snapshot.url.contains("webtrading", ignoreCase = true) ||
+                live.sellPrice != null ||
+                live.buyPrice != null
+
             val result = aiEngine.analyzeExnessPage(
                 snapshot = snapshot,
-                userGoal = "Boss Out autonomous cycle: read chart, find highest-probability entry/exit/SL/TP, and recommend exact clickable actions.",
+                userGoal = "Boss Out autonomous high-accuracy cycle: audit the live chart, calculate high-confluence entry/exit/SL/TP, and recommend exact safe browser clicks or navigation.",
+                highAccuracyMode = true,
+                appStateSummary = buildCurrentPageContext(),
             )
             _lastAnalysis.value = result
             _analysisState.value = AnalysisUiState.Success(result)
@@ -715,25 +794,76 @@ class TronViewModel(application: Application) : AndroidViewModel(application) {
             val bias = result.marketBias.uppercase()
             val minConf = _sessionState.value.autoPlaceThresholdConfidence
             val cycles = _sessionState.value.cyclesCompleted + 1
+            var actionSummary = "Cycle #$cycles: ${result.symbolDetected} $bias (${result.confidenceScore}% / min ${minConf}%)"
 
-            var actionSummary = "Cycle #$cycles: ${result.symbolDetected} $bias (${result.confidenceScore}%)"
             if ((bias == "BULLISH" || bias == "BEARISH") && result.confidenceScore >= minConf) {
                 val side = if (bias == "BEARISH") "SELL" else "BUY"
                 val sl = Regex("\\d+(?:,\\d{3})*(?:\\.\\d+)?").find(result.stopLoss)?.value?.replace(",", "")?.toDoubleOrNull()
                 val tp = Regex("\\d+(?:,\\d{3})*(?:\\.\\d+)?").find(result.takeProfit)?.value?.replace(",", "")?.toDoubleOrNull()
-                val lot = _sessionState.value.bossOutLotSize.coerceIn(0.01, _maxLotCap.value)
-                val execRes = webController.placeLiveOrder(side, lot, sl, tp)
-                actionSummary += " -> Auto $side $lot: ${execRes.message}"
-            } else {
-                // Execute safe non-destructive navigation/analysis steps if present
-                val firstNav = result.suggestedActions.firstOrNull {
-                    it.type in listOf("SCROLL_DOWN", "SCROLL_UP", "ZOOM_IN", "ZOOM_OUT", "NAVIGATE")
-                }
-                if (firstNav != null) {
-                    handleSuggestedAction(firstNav)
-                    actionSummary += " -> ${firstNav.label}"
+                if (sl != null && tp != null) {
+                    val lot = _sessionState.value.bossOutLotSize.coerceIn(0.01, _maxLotCap.value)
+                    val execRes = webController.placeLiveOrder(side, lot, sl, tp)
+                    actionSummary += " -> Auto $side $lot: ${execRes.message}"
+                    if (execRes.ok) {
+                        val sym = execRes.symbol.ifBlank { result.symbolDetected.ifBlank { "XAUUSD" } }
+                        val fillPrice = execRes.executedPrice ?: PnlCalculator.specFor(sym).defaultPrice
+                        repository.placeOrder(
+                            TrackedOrderEntity(
+                                symbol = sym,
+                                side = side,
+                                lots = lot,
+                                entryPrice = fillPrice,
+                                currentPrice = fillPrice,
+                                stopLoss = sl,
+                                takeProfit = tp,
+                                status = "OPEN",
+                                strategy = "Boss Out Auto (${result.confidenceScore}%)",
+                                notes = "Autonomous high-accuracy execution • R:R ${result.riskRewardRatio}",
+                            ),
+                        )
+                        val tradeSpeech = "Boss Out trade placed: $side $lot $sym at ${PnlCalculator.formatPrice(sym, fillPrice)}, confidence ${result.confidenceScore}%, SL $sl, TP $tp."
+                        _latestLiveThought.value = tradeSpeech
+                        appendAssistantMessage(
+                            text = tradeSpeech,
+                            commandBadge = "BOSS AUTO-TRADE",
+                            category = "AI",
+                        )
+                        voiceManager.speak(tradeSpeech, flush = true)
+                    } else {
+                        appendAssistantMessage(
+                            text = "Boss Out attempted $side $lot on ${result.symbolDetected}: ${execRes.message}",
+                            commandBadge = "BOSS AUTO-RETRY",
+                            category = "AI",
+                        )
+                    }
                 } else {
-                    actionSummary += " -> Held (below ${minConf}% threshold)"
+                    actionSummary += " -> Held (high accuracy requires numeric SL & TP)"
+                }
+            } else {
+                val safeAction = result.suggestedActions.firstOrNull { act ->
+                    (act.type == "CLICK_INDEX" && !act.isSensitive && act.elementIndex != null) ||
+                        act.type in listOf("NAVIGATE", "SCROLL_DOWN", "SCROLL_UP", "ZOOM_IN", "ZOOM_OUT")
+                }
+                if (safeAction != null) {
+                    handleSuggestedAction(safeAction)
+                    actionSummary += " -> Auto-action: ${safeAction.label}"
+                    val stepMsg = "Boss Out update (cycle #$cycles): ${safeAction.label} while tracking ${result.symbolDetected} (${result.confidenceScore}% vs ${minConf}% min)."
+                    _latestLiveThought.value = stepMsg
+                    voiceManager.speak(stepMsg, flush = false)
+                } else if (!isOnTradingTerminal) {
+                    val terminalUrl = "https://my.exness.com/webtrading/"
+                    webController.navigateTo(terminalUrl)
+                    actionSummary += " -> Opened Web Terminal"
+                    val navMsg = "Opening the Exness Web Terminal now so I can track the live graph for you, Boss."
+                    _latestLiveThought.value = navMsg
+                    appendAssistantMessage(
+                        text = navMsg,
+                        commandBadge = "OPENED TERMINAL",
+                        category = "AI",
+                    )
+                    voiceManager.speak(navMsg, flush = false)
+                } else {
+                    actionSummary += " -> Monitoring (below boosted ${minConf}% bar)"
                 }
             }
 
@@ -755,7 +885,14 @@ class TronViewModel(application: Application) : AndroidViewModel(application) {
     fun setInstantExecutionArmed(armed: Boolean) {
         _instantExecutionArmed.value = armed
         if (!armed && _sessionState.value.bossOutEnabled) {
-            _sessionState.value = _sessionState.value.copy(bossOutEnabled = false)
+            val current = _sessionState.value
+            val restored = current.previousConfidenceThreshold ?: current.autoPlaceThresholdConfidence
+            _sessionState.value = current.copy(
+                bossOutEnabled = false,
+                autoPlaceThresholdConfidence = restored,
+                accuracyBoostActive = false,
+                previousConfidenceThreshold = null,
+            )
             bossAutoCycleJob?.cancel()
             bossAutoCycleJob = null
         }
@@ -961,7 +1098,12 @@ class TronViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val snapshot = webController.capturePageSnapshot()
                 logAction("AI vision scan started on ${snapshot.url}")
-                val result = aiEngine.analyzeExnessPage(snapshot, userGoal)
+                val result = aiEngine.analyzeExnessPage(
+                    snapshot = snapshot,
+                    userGoal = userGoal,
+                    highAccuracyMode = _sessionState.value.bossOutEnabled,
+                    appStateSummary = buildCurrentPageContext(),
+                )
                 _lastAnalysis.value = result
                 _analysisState.value = AnalysisUiState.Success(result)
                 logAction("AI signal: ${result.symbolDetected} ${result.marketBias} (${result.confidenceScore}%)")
@@ -1238,6 +1380,18 @@ class TronViewModel(application: Application) : AndroidViewModel(application) {
                     webController.navigateTo(url)
                     "OPENED EXNESS"
                 }
+            }
+            "REFRESH_TERMINAL" -> {
+                refreshLiveTerminal()
+                "SYNCED TERMINAL"
+            }
+            "ENABLE_BOSS_OUT" -> {
+                setBossOutMode(enabled = true, announce = false)
+                "BOSS OUT • ${_sessionState.value.autoPlaceThresholdConfidence}%"
+            }
+            "DISABLE_BOSS_OUT" -> {
+                setBossOutMode(enabled = false, announce = false)
+                "PROTECTED MODE"
             }
             "PLAY_YOUTUBE" -> {
                 val q = cmd.youtubeQuery ?: "forex gold price action setup"

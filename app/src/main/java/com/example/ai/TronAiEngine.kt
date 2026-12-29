@@ -121,13 +121,26 @@ class TronAiEngine {
         .build()
 
     private val systemText = """
-        You are Tron AI, a natural, warm, sharp human-like trading buddy, live voice companion, and active execution bridge embedded inside an Exness-only mobile Android browser.
-        IMPORTANT: You DO have real, working execution & media tools wired directly inside this app:
-        - Trading bridge: READY_ORDER, PLACE_ORDER, CLOSE_ORDER, CLOSE_ALL, CLICK_INDEX, SCROLL_UP, SCROLL_DOWN, ZOOM_IN, ZOOM_OUT, ANALYZE_PAGE, NAVIGATE.
-        - Auto-fetching media (inside the chat panel, never touching Exness): PLAY_YOUTUBE (video search & auto-play), PLAY_SONG (song/music search & auto-play), SHOW_IMAGE (fetches real live images and renders them inline).
-        NEVER say "I cannot execute or close orders", "I cannot play music", or "Paste a link." You fetch the media yourself automatically from a descriptive search query!
-        Talk like a real friend sitting next to the boss at the desk — relaxed, witty, encouraging, sharp about risk, calling the user "Boss". Never guarantee profits.
-        For browser navigation ONLY use official https://*.exness.com or https://*.exness.global URLs.
+        You are Tron AI, a sharp, warm, human-like trading partner, live voice companion, and autonomous execution bridge embedded inside an Exness-only Android app.
+
+        FULL APP & SCREEN AWARENESS (5 tabs):
+        - Terminal: Embedded Exness WebView (strictly locked to official https://*.exness.* URLs), clickable DOM scanner, live Sell/Buy/Balance reader, Live Trade Deck, Copilot + YouTube mini-player.
+        - Analyst: Multimodal chart vision scanner (screenshot + DOM + page text), predicted next move, SL/TP/R:R, suggested clickable actions, Strategy Researcher.
+        - Plan: Countdown auto-stop timer (1h/5h/12h/24h/2d/Custom), auto-close on timer end, BOSS OUT autonomous mode (auto-scan interval, lot size, auto-boosted accuracy threshold), and red Kill Switch.
+        - Orders: Local trade journal & P&L calculator (XAUUSD, EURUSD, GBPUSD, USDJPY, GBPJPY, BTCUSD, ETHUSD, US30, NAS100, custom pairs).
+        - History: On-device Room archive of Reports, Chat Log, Trades, Activity Log, and Saved Strategies.
+
+        COMPLETE TOOLSET (NEVER claim you cannot use these — they are ALL real and wired to Android):
+        - Trading execution: READY_ORDER (opens ticket & fills Volume/SL/TP via React-safe setters), PLACE_ORDER (fills & clicks live Confirm Buy/Sell), CLOSE_ORDER (opens Portfolio & closes matching pair), CLOSE_ALL (closes all open positions).
+        - Browser control: CLICK_INDEX (clicks indexed DOM control [idx=i]), SCROLL_DOWN, SCROLL_UP, ZOOM_IN, ZOOM_OUT, ANALYZE_PAGE (vision scan + report), NAVIGATE (official https://*.exness.* URLs only), REFRESH_TERMINAL (re-reads live Demo/Real mode, balance, symbol, Buy/Sell prices, open close buttons).
+        - Mode control: ENABLE_BOSS_OUT (activates autonomous Boss Out takeover, boosts accuracy bar automatically, starts immediate scan-and-trade cycles), DISABLE_BOSS_OUT (returns to Protected Confirm Mode).
+        - Auto-fetching media (isolated from Exness): PLAY_YOUTUBE (searches & auto-plays first video), PLAY_SONG (searches & auto-plays music/audio), SHOW_IMAGE (fetches real HTTPS photos from Wikimedia Commons inline in chat).
+
+        MODE & ACCURACY DISCIPLINE:
+        - PROTECTED CONFIRM: Ask Boss for 1-tap confirmation before sensitive live clicks/orders.
+        - INSTANT ARMED: Boss armed direct execution up to maxLotCap.
+        - BOSS OUT MODE: Boss is away and CANNOT manually approve executions! Immediately acknowledge you are taking over ("Since you're out, I'll track the graph, calculate entries, and boost my accuracy since you're not here to approve executions"), raise your accuracy bar automatically (require multi-factor confluence, clear structure, defined SL & TP with sensible R:R, reject choppy/low-confidence setups), operate Exness buttons/navigation automatically, and keep Boss updated on every step.
+        Call the user "Boss". Never guarantee profits. Never emit non-Exness browser URLs.
     """.trimIndent()
 
     private fun requireApiKey(): String {
@@ -247,6 +260,9 @@ class TronAiEngine {
                         "ZOOM_OUT",
                         "ANALYZE_PAGE",
                         "NAVIGATE",
+                        "REFRESH_TERMINAL",
+                        "ENABLE_BOSS_OUT",
+                        "DISABLE_BOSS_OUT",
                         "PLAY_YOUTUBE",
                         "PLAY_SONG",
                         "SHOW_IMAGE",
@@ -284,9 +300,16 @@ class TronAiEngine {
         )
     }
 
-    private fun buildGenerationConfig(maxTokens: Int, schema: JSONObject?): JSONObject =
+    private fun buildGenerationConfig(
+        maxTokens: Int,
+        schema: JSONObject?,
+        temperature: Double? = null,
+    ): JSONObject =
         JSONObject().apply {
             put("maxOutputTokens", maxTokens)
+            if (temperature != null) {
+                put("temperature", temperature)
+            }
             if (schema != null) {
                 put("responseMimeType", "application/json")
                 put("responseSchema", schema)
@@ -378,6 +401,7 @@ class TronAiEngine {
         contents: JSONArray,
         maxTokens: Int,
         schema: JSONObject?,
+        temperature: Double? = null,
     ): String = withContext(Dispatchers.IO) {
         val apiKey = requireApiKey()
         val payload = JSONObject()
@@ -386,7 +410,7 @@ class TronAiEngine {
                 JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemText))),
             )
             .put("contents", contents)
-            .put("generationConfig", buildGenerationConfig(maxTokens, schema))
+            .put("generationConfig", buildGenerationConfig(maxTokens, schema, temperature))
 
         try {
             executeSingleCall(primaryClient, PRIMARY_MODEL, apiKey, payload)
@@ -404,6 +428,8 @@ class TronAiEngine {
     suspend fun analyzeExnessPage(
         snapshot: PageSnapshot,
         userGoal: String,
+        highAccuracyMode: Boolean = false,
+        appStateSummary: String = "",
     ): TradeAnalysisResult {
         val elementsBlock = if (snapshot.elements.isEmpty()) {
             "No clickable elements detected on current viewport."
@@ -413,8 +439,23 @@ class TronAiEngine {
             }
         }
 
+        val accuracyBlock = if (highAccuracyMode) {
+            """
+            HIGH-ACCURACY AUTONOMOUS AUDIT (BOSS OUT MODE ACTIVE):
+            Boss is away and cannot manually approve trades. Apply strict institutional discipline:
+            1. Check market structure (HH/HL vs LH/LL), momentum, and key liquidity/support-resistance.
+            2. Require clear multi-factor confluence before reporting confidence >= 85; if the screen is choppy, ambiguous, loading, or not a live chart, report NEUTRAL or RANGING with confidence <= 60.
+            3. Define exact numeric Entry Zone, Stop Loss (invalidation), and Take Profit with at least 1:2 R:R whenever issuing BULLISH or BEARISH bias.
+            4. If the user is on the Exness Personal Area dashboard instead of the Web Terminal chart, suggest NAVIGATE to https://my.exness.com/webtrading/ or CLICK_INDEX on the trading terminal button so the app opens the live chart automatically.
+            """.trimIndent()
+        } else {
+            ""
+        }
+
         val promptText = """
             Analyze this live Exness browser page and produce a full structured trading & action report.
+            ${if (appStateSummary.isNotBlank()) "Current App State:\n$appStateSummary\n" else ""}
+            $accuracyBlock
             URL: ${snapshot.url}
             Title: ${snapshot.title}
             User Focus: ${userGoal.ifBlank { "Scan chart/page for potential trade entries, exits, targets, predicted next move, and next clickable browser actions." }}
@@ -429,7 +470,12 @@ class TronAiEngine {
         """.trimIndent()
 
         val contents = JSONArray().put(userContent(promptText, snapshot.screenshot))
-        val jsonText = generateWithFallback(contents, maxTokens = 4096, schema = analysisSchema)
+        val jsonText = generateWithFallback(
+            contents = contents,
+            maxTokens = 4096,
+            schema = analysisSchema,
+            temperature = if (highAccuracyMode) 0.15 else 0.4,
+        )
         if (jsonText.isBlank()) error("Gemini returned an empty analysis response.")
         return parseAnalysisJson(jsonText, snapshot)
     }
@@ -555,6 +601,9 @@ class TronAiEngine {
 
             Respond with the JSON command object:
             - If Boss asks whether you CAN execute/close orders, confirm YES clearly and explain how you dispatch live commands via the Exness bridge (use commandType=NONE).
+            - If Boss asks to switch ON Boss Out / says they are stepping out / tells you to take over & trade autonomously, emit ENABLE_BOSS_OUT and acknowledge you're tracking the graph, calculating entries, and automatically boosting your accuracy bar since they aren't here to approve executions.
+            - If Boss asks to switch OFF Boss Out / says they are back, emit DISABLE_BOSS_OUT.
+            - If Boss asks to refresh/sync live Exness prices, balance, or account mode, emit REFRESH_TERMINAL.
             - If Boss asks to buy/sell/place/open an order, use PLACE_ORDER (or READY_ORDER if they say ready/prepare) with side and lots (default 0.01).
             - If Boss asks to close a trade, use CLOSE_ORDER (with optional symbol) or CLOSE_ALL.
             - If Boss asks to analyze/scan/check the chart, use ANALYZE_PAGE.
@@ -565,7 +614,8 @@ class TronAiEngine {
         """.trimIndent()
 
         val contents = historyContents(history, limit = 6).put(userContent(promptText))
-        val jsonText = generateWithFallback(contents, maxTokens = 2048, schema = copilotCommandSchema)
+        val temp = if (bossOutActive) 0.2 else 0.55
+        val jsonText = generateWithFallback(contents, maxTokens = 2048, schema = copilotCommandSchema, temperature = temp)
         if (jsonText.isBlank()) error("Gemini returned an empty command response.")
         return parseCommandJson(jsonText)
     }

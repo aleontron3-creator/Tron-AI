@@ -30,6 +30,8 @@ data class SessionState(
     val bossOutEnabled: Boolean = false,
     val bossOutLotSize: Double = 0.01,
     val autoPlaceThresholdConfidence: Int = 78,
+    val accuracyBoostActive: Boolean = false,
+    val previousConfidenceThreshold: Int? = null,
     val lastCycleMessage: String? = null,
     val cyclesCompleted: Int = 0,
 ) {
