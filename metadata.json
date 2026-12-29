@@ -1,0 +1,6 @@
+{
+  "name": "Tron AI",
+  "description": "AI-powered Exness trading browser assistant for chart analysis, strategy research, entry and exit targets, P&L tracking, and full trade reports.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

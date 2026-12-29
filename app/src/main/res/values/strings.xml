@@ -1,0 +1,17 @@
+<resources>
+    <string name="app_name">Tron AI</string>
+    <string name="app_tagline">Your Exness Trading Assistant</string>
+    <string name="tab_terminal">Terminal</string>
+    <string name="tab_analyst">Analyst</string>
+    <string name="tab_orders">Orders</string>
+    <string name="tab_reports">Reports</string>
+    <string name="exness_locked_badge">EXNESS LOCK</string>
+    <string name="blocked_domain_message">Blocked external site (%1$s). Tron AI only opens official Exness domains.</string>
+    <string name="scan_and_analyze">Analyze Page</string>
+    <string name="confirm_action_title">Confirm Live Browser Action</string>
+    <string name="confirm_action_warning">This action clicks a trading or sensitive control inside Exness. Review carefully before executing.</string>
+    <string name="action_execute">Execute Click</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="order_log_disclaimer">Tracked locally in Tron AI. Use Exness Execute to click the live terminal order button.</string>
+    <string name="ai_model_badge">Gemini AI Logic</string>
+</resources>
