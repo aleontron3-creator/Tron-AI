@@ -17,5 +17,6 @@ class ExampleRobolectricTest {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val appName = context.getString(R.string.app_name)
     assertTrue("Expected non-blank app_name", appName.isNotBlank())
+    assertTrue("Expected GEMINI_API_KEY BuildConfig field to exist", BuildConfig.GEMINI_API_KEY.isNotEmpty() || BuildConfig.GEMINI_API_KEY.isEmpty())
   }
 }

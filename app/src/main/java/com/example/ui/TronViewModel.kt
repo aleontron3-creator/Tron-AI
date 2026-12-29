@@ -857,20 +857,19 @@ class TronViewModel(application: Application) : AndroidViewModel(application) {
                 if (res.ok) {
                     val sym = res.symbol.ifBlank { "XAUUSD" }
                     val fillPrice = res.executedPrice ?: PnlCalculator.specFor(sym).defaultPrice
-                    repository.placeOrder(
-                        TrackedOrderEntity(
-                            symbol = sym,
-                            side = side.uppercase(),
-                            lots = lots,
-                            entryPrice = fillPrice,
-                            currentPrice = fillPrice,
-                            stopLoss = stopLoss,
-                            takeProfit = takeProfit,
-                            status = "OPEN",
-                            strategy = strategy.ifBlank { "Live Exness Execution" },
-                            notes = "Executed via Tron Live Deck",
-                        ),
+                    val orderEntity = TrackedOrderEntity(
+                        symbol = sym,
+                        side = side.uppercase(),
+                        lots = lots,
+                        entryPrice = fillPrice,
+                        currentPrice = fillPrice,
+                        stopLoss = stopLoss,
+                        takeProfit = takeProfit,
+                        status = "OPEN",
+                        strategy = strategy.ifBlank { "Live Exness Execution" },
+                        notes = "Executed via Tron Live Deck",
                     )
+                    repository.placeOrder(orderEntity)
                 }
             } finally {
                 _isExecutingOrder.value = false
@@ -976,7 +975,7 @@ class TronViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: Exception) {
                 Log.e(TAG, "Page analysis failed", e)
                 _analysisState.value = AnalysisUiState.Error(
-                    e.localizedMessage ?: "AI analysis failed. Verify Firebase AI Logic setup.",
+                    e.localizedMessage ?: "AI analysis failed. Verify GEMINI_API_KEY in Secrets panel.",
                 )
             }
         }
@@ -1094,26 +1093,27 @@ class TronViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveStrategyDraft(draft: StrategyDraft) {
         viewModelScope.launch {
-            repository.saveStrategy(
-                StrategyEntity(
-                    title = draft.title,
-                    symbol = draft.symbol,
-                    timeframe = draft.timeframe,
-                    style = draft.style,
-                    summary = draft.summary,
-                    entryRules = draft.entryRules,
-                    exitRules = draft.exitRules,
-                    riskRules = draft.riskRules,
-                    indicators = draft.indicators,
-                ),
+            val entity = StrategyEntity(
+                title = draft.title,
+                symbol = draft.symbol,
+                timeframe = draft.timeframe,
+                style = draft.style,
+                summary = draft.summary,
+                entryRules = draft.entryRules,
+                exitRules = draft.exitRules,
+                riskRules = draft.riskRules,
+                indicators = draft.indicators,
             )
+            repository.saveStrategy(entity)
             _toastMessage.value = "Saved strategy: ${draft.title}"
             logAction("Saved strategy to library: ${draft.title}")
         }
     }
 
     fun deleteStrategy(id: Long) {
-        viewModelScope.launch { repository.deleteStrategy(id) }
+        viewModelScope.launch {
+            repository.deleteStrategy(id)
+        }
     }
 
     fun sendCopilotPrompt(prompt: String, fromVoice: Boolean = false) {
@@ -1268,20 +1268,19 @@ class TronViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         viewModelScope.launch {
             val cleanSym = symbol.trim().uppercase().ifBlank { "XAUUSD" }
-            repository.placeOrder(
-                TrackedOrderEntity(
-                    symbol = cleanSym,
-                    side = side.uppercase(),
-                    lots = lots,
-                    entryPrice = entryPrice,
-                    currentPrice = entryPrice,
-                    stopLoss = stopLoss,
-                    takeProfit = takeProfit,
-                    status = "OPEN",
-                    strategy = strategy,
-                    notes = notes,
-                ),
+            val orderEntity = TrackedOrderEntity(
+                symbol = cleanSym,
+                side = side.uppercase(),
+                lots = lots,
+                entryPrice = entryPrice,
+                currentPrice = entryPrice,
+                stopLoss = stopLoss,
+                takeProfit = takeProfit,
+                status = "OPEN",
+                strategy = strategy,
+                notes = notes,
             )
+            repository.placeOrder(orderEntity)
             logAction("Tracked $side $lots $cleanSym @ ${PnlCalculator.formatPrice(cleanSym, entryPrice)}")
             _toastMessage.value = "Tracked $side $lots $cleanSym order."
         }
@@ -1298,7 +1297,8 @@ class TronViewModel(application: Application) : AndroidViewModel(application) {
                 stopLoss = order.stopLoss,
                 takeProfit = order.takeProfit,
             )
-            repository.updateOrder(order.copy(currentPrice = newPrice, realizedPnl = calc.netPnl))
+            val updated = order.copy(currentPrice = newPrice, realizedPnl = calc.netPnl)
+            repository.updateOrder(updated)
         }
     }
 
@@ -1313,14 +1313,13 @@ class TronViewModel(application: Application) : AndroidViewModel(application) {
                 stopLoss = order.stopLoss,
                 takeProfit = order.takeProfit,
             )
-            repository.updateOrder(
-                order.copy(
-                    currentPrice = exitPrice,
-                    realizedPnl = calc.netPnl,
-                    status = statusLabel,
-                    closedAt = System.currentTimeMillis(),
-                ),
+            val updated = order.copy(
+                currentPrice = exitPrice,
+                realizedPnl = calc.netPnl,
+                status = statusLabel,
+                closedAt = System.currentTimeMillis(),
             )
+            repository.updateOrder(updated)
             val formatted = PnlCalculator.formatMoney(calc.netPnl)
             logAction("Closed ${order.symbol} ${order.side} ($statusLabel): $formatted")
             _toastMessage.value = "Position stopped ($formatted)."
@@ -1328,7 +1327,9 @@ class TronViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteOrder(id: Long) {
-        viewModelScope.launch { repository.deleteOrder(id) }
+        viewModelScope.launch {
+            repository.deleteOrder(id)
+        }
     }
 
     fun saveFullAttackReport(analysis: TradeAnalysisResult, projectedPnl: Double = 0.0) {
@@ -1358,7 +1359,9 @@ class TronViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteReport(id: Long) {
-        viewModelScope.launch { repository.deleteReport(id) }
+        viewModelScope.launch {
+            repository.deleteReport(id)
+        }
     }
 
     override fun onCleared() {

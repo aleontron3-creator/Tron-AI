@@ -51,7 +51,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.example.ai.configureAppCheck
 import com.example.ui.TronViewModel
 import com.example.ui.components.SensitiveActionConfirmationDialog
 import com.example.ui.screens.AnalystScreen
@@ -78,9 +77,6 @@ private enum class TronTab(
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        // Configure Firebase App Check with launch intent before Compose UI, ViewModels, or AI calls.
-        configureAppCheck(this, intent)
 
         enableEdgeToEdge()
 

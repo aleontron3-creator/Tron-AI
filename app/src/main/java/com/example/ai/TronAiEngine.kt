@@ -1,47 +1,34 @@
 package com.example.ai
 
+import android.graphics.Bitmap
+import android.util.Base64
 import android.util.Log
+import com.example.BuildConfig
 import com.example.browser.ExnessDomainPolicy
 import com.example.browser.PageSnapshot
 import com.example.media.FetchedImage
-import com.google.firebase.Firebase
-import com.google.firebase.ai.GenerativeModel
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.Content
-import com.google.firebase.ai.type.QuotaExceededException
-import com.google.firebase.ai.type.RequestTimeoutException
-import com.google.firebase.ai.type.Schema
-import com.google.firebase.ai.type.ServerException
-import com.google.firebase.ai.type.ThinkingLevel
-import com.google.firebase.ai.type.content
-import com.google.firebase.ai.type.generationConfig
-import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.net.SocketTimeoutException
+import java.util.concurrent.TimeUnit
 
 private const val TAG = "TronAiEngine"
-private const val PRIMARY_MODEL = "gemini-4-hydrogen"
-private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
-private const val PRIMARY_TIMEOUT_MS = 25_000L
-private const val FALLBACK_TIMEOUT_MS = 35_000L
-
-private val TRANSIENT_HTTP_REGEX = Regex("\\b(?:429|503|504)\\b")
-private val NON_TRANSIENT_HTTP_REGEX = Regex("\\b(?:400|401|403)\\b")
-private val TRANSIENT_PHRASES = listOf(
-    "unavailable",
-    "overloaded",
-    "high demand",
-    "resource exhausted",
-    "resource_exhausted",
-    "quota",
-    "rate limit",
-    "too many requests",
-    "deadline exceeded",
-)
+private const val GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+private const val PRIMARY_MODEL = "gemini-2.5-flash"
+private const val FALLBACK_MODEL = "gemini-2.5-flash-lite"
+private const val PLACEHOLDER_KEY = "GEMINI_API_KEY_PLACEHOLDER"
+private const val PRIMARY_TIMEOUT_SEC = 25L
+private const val FALLBACK_TIMEOUT_SEC = 35L
+private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
 data class SuggestedBrowserAction(
     val type: String, // CLICK_INDEX, SCROLL_DOWN, SCROLL_UP, ZOOM_IN, ZOOM_OUT, NAVIGATE, PREPARE_ORDER
@@ -119,7 +106,19 @@ data class LiveThoughtPulse(
     val imageQuery: String? = null,
 )
 
+private class TransientApiException(message: String, cause: Throwable? = null) : IOException(message, cause)
+
 class TronAiEngine {
+
+    private val primaryClient = OkHttpClient.Builder()
+        .connectTimeout(15L, TimeUnit.SECONDS)
+        .readTimeout(PRIMARY_TIMEOUT_SEC, TimeUnit.SECONDS)
+        .writeTimeout(15L, TimeUnit.SECONDS)
+        .build()
+
+    private val fallbackClient = primaryClient.newBuilder()
+        .readTimeout(FALLBACK_TIMEOUT_SEC, TimeUnit.SECONDS)
+        .build()
 
     private val systemText = """
         You are Tron AI, a natural, warm, sharp human-like trading buddy, live voice companion, and active execution bridge embedded inside an Exness-only mobile Android browser.
@@ -131,269 +130,275 @@ class TronAiEngine {
         For browser navigation ONLY use official https://*.exness.com or https://*.exness.global URLs.
     """.trimIndent()
 
-    private val analysisSchema = Schema.obj(
-        properties = mapOf(
-            "symbolDetected" to Schema.string(description = "Detected trading symbol like XAUUSD, EURUSD, BTCUSD, or General Exness Page"),
-            "marketBias" to Schema.enumeration(listOf("BULLISH", "BEARISH", "NEUTRAL", "RANGING"), description = "Directional bias"),
-            "confidenceScore" to Schema.integer(description = "Confidence percentage from 0 to 100"),
-            "chartPattern" to Schema.string(description = "Detected chart structure or page state"),
-            "summary" to Schema.string(description = "Concise institutional analysis of the visible Exness screen"),
-            "entryZone" to Schema.string(description = "Potential entry price or zone"),
-            "stopLoss" to Schema.string(description = "Suggested stop loss level"),
-            "takeProfit" to Schema.string(description = "Suggested take profit target level"),
-            "riskRewardRatio" to Schema.string(description = "Risk to reward ratio such as 1:2.5"),
-            "predictedNextMove" to Schema.string(description = "Short-term predicted next price move and invalidation trigger"),
-            "recommendedStrategy" to Schema.string(description = "Best matching strategy name and brief rationale"),
-            "indicatorsRead" to Schema.array(Schema.string(), description = "Key signals, price action observations, or DOM cues"),
-            "riskWarnings" to Schema.array(Schema.string(), description = "Risk factors and cautions before entering"),
-            "suggestedActions" to Schema.array(
-                items = Schema.obj(
-                    properties = mapOf(
-                        "type" to Schema.enumeration(
-                            listOf("CLICK_INDEX", "SCROLL_DOWN", "SCROLL_UP", "ZOOM_IN", "ZOOM_OUT", "NAVIGATE", "PREPARE_ORDER"),
-                            description = "Action type for the browser",
-                        ),
-                        "label" to Schema.string(description = "Short button label"),
-                        "reason" to Schema.string(description = "Why this step helps"),
-                        "elementIndex" to Schema.integer(description = "DOM index if type is CLICK_INDEX", nullable = true),
-                        "targetUrl" to Schema.string(description = "Allowed Exness URL if type is NAVIGATE", nullable = true),
-                    ),
-                    optionalProperties = listOf("elementIndex", "targetUrl"),
-                ),
-                description = "Up to 5 actionable next browser steps",
-            ),
-        ),
-    )
-
-    private val strategySchema = Schema.obj(
-        properties = mapOf(
-            "title" to Schema.string(description = "Short professional strategy name"),
-            "symbol" to Schema.string(description = "Target instrument"),
-            "timeframe" to Schema.string(description = "Target chart timeframe"),
-            "style" to Schema.string(description = "Trading style"),
-            "summary" to Schema.string(description = "Overview of market edge and conditions"),
-            "entryRules" to Schema.string(description = "Step-by-step entry confirmation checklist"),
-            "exitRules" to Schema.string(description = "Take profit and trailing stop exit rules"),
-            "riskRules" to Schema.string(description = "Position sizing, stop loss, and session limits"),
-            "indicators" to Schema.string(description = "Comma-separated indicators and settings"),
-        ),
-    )
-
-    private val copilotCommandSchema = Schema.obj(
-        properties = mapOf(
-            "replyText" to Schema.string(
-                description = "Natural, human-like spoken reply to Boss (1-3 sentences) describing what you are doing, fetching, or thinking.",
-            ),
-            "commandType" to Schema.enumeration(
-                listOf(
-                    "NONE",
-                    "READY_ORDER",
-                    "PLACE_ORDER",
-                    "CLOSE_ORDER",
-                    "CLOSE_ALL",
-                    "CLICK_INDEX",
-                    "SCROLL_DOWN",
-                    "SCROLL_UP",
-                    "ZOOM_IN",
-                    "ZOOM_OUT",
-                    "ANALYZE_PAGE",
-                    "NAVIGATE",
-                    "PLAY_YOUTUBE",
-                    "PLAY_SONG",
-                    "SHOW_IMAGE",
-                ),
-                description = "Action command for Tron AI's live Android execution & media bridge to perform automatically right now.",
-            ),
-            "side" to Schema.enumeration(listOf("BUY", "SELL"), description = "Order direction if READY_ORDER or PLACE_ORDER", nullable = true),
-            "lots" to Schema.double(description = "Lot size if READY_ORDER or PLACE_ORDER (default 0.01 if unspecified)", nullable = true),
-            "stopLoss" to Schema.double(description = "Optional stop loss price level", nullable = true),
-            "takeProfit" to Schema.double(description = "Optional take profit price level", nullable = true),
-            "symbol" to Schema.string(description = "Optional trading pair filter such as XAUUSD or EURUSD", nullable = true),
-            "elementIndex" to Schema.integer(description = "DOM index if commandType is CLICK_INDEX", nullable = true),
-            "targetUrl" to Schema.string(description = "Official Exness HTTPS URL if commandType is NAVIGATE", nullable = true),
-            "youtubeQuery" to Schema.string(description = "Descriptive YouTube video search query for auto-fetch & playback", nullable = true),
-            "musicQuery" to Schema.string(description = "Song title, artist, or vibe search query for auto-fetch & playback", nullable = true),
-            "imageQuery" to Schema.string(description = "Descriptive image search query to auto-fetch real images into chat", nullable = true),
-        ),
-        optionalProperties = listOf(
-            "side",
-            "lots",
-            "stopLoss",
-            "takeProfit",
-            "symbol",
-            "elementIndex",
-            "targetUrl",
-            "youtubeQuery",
-            "musicQuery",
-            "imageQuery",
-        ),
-    )
-
-    private val thoughtPulseSchema = Schema.obj(
-        properties = mapOf(
-            "thoughtText" to Schema.string(
-                description = "Spontaneous, lively 1-2 sentence spoken thought to Boss just like a friend sitting beside them.",
-            ),
-            "category" to Schema.enumeration(
-                listOf("CHAT", "GRAPH", "ENTRY", "EXIT", "STORY", "YOUTUBE", "MUSIC", "IMAGE"),
-                description = "Type of spontaneous companion remark or auto-fetched media drop",
-            ),
-            "youtubeQuery" to Schema.string(
-                description = "Optional descriptive YouTube video query when category is YOUTUBE",
-                nullable = true,
-            ),
-            "musicQuery" to Schema.string(
-                description = "Optional song/music query when category is MUSIC",
-                nullable = true,
-            ),
-            "imageQuery" to Schema.string(
-                description = "Optional visual/image search query when category is IMAGE",
-                nullable = true,
-            ),
-        ),
-        optionalProperties = listOf("youtubeQuery", "musicQuery", "imageQuery"),
-    )
-
-    private fun analysisConfig(level: ThinkingLevel) = generationConfig {
-        responseMimeType = "application/json"
-        responseSchema = analysisSchema
-        maxOutputTokens = 4096
-        thinkingConfig = thinkingConfig { thinkingLevel = level }
-    }
-
-    private fun strategyConfig(level: ThinkingLevel) = generationConfig {
-        responseMimeType = "application/json"
-        responseSchema = strategySchema
-        maxOutputTokens = 4096
-        thinkingConfig = thinkingConfig { thinkingLevel = level }
-    }
-
-    private fun commandConfig(level: ThinkingLevel) = generationConfig {
-        responseMimeType = "application/json"
-        responseSchema = copilotCommandSchema
-        maxOutputTokens = 2048
-        thinkingConfig = thinkingConfig { thinkingLevel = level }
-    }
-
-    private fun thoughtConfig(level: ThinkingLevel) = generationConfig {
-        responseMimeType = "application/json"
-        responseSchema = thoughtPulseSchema
-        maxOutputTokens = 1024
-        thinkingConfig = thinkingConfig { thinkingLevel = level }
-    }
-
-    private fun chatConfig(level: ThinkingLevel) = generationConfig {
-        maxOutputTokens = 2048
-        thinkingConfig = thinkingConfig { thinkingLevel = level }
-    }
-
-    private val primaryAnalysisModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = PRIMARY_MODEL,
-            generationConfig = analysisConfig(ThinkingLevel.LOW),
-            systemInstruction = content { text(systemText) },
-        )
-    }
-
-    private val fallbackAnalysisModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = FALLBACK_MODEL,
-            generationConfig = analysisConfig(ThinkingLevel.MINIMAL),
-            systemInstruction = content { text(systemText) },
-        )
-    }
-
-    private val primaryStrategyModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = PRIMARY_MODEL,
-            generationConfig = strategyConfig(ThinkingLevel.LOW),
-            systemInstruction = content { text(systemText) },
-        )
-    }
-
-    private val fallbackStrategyModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = FALLBACK_MODEL,
-            generationConfig = strategyConfig(ThinkingLevel.MINIMAL),
-            systemInstruction = content { text(systemText) },
-        )
-    }
-
-    private val primaryCommandModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = PRIMARY_MODEL,
-            generationConfig = commandConfig(ThinkingLevel.LOW),
-            systemInstruction = content { text(systemText) },
-        )
-    }
-
-    private val fallbackCommandModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = FALLBACK_MODEL,
-            generationConfig = commandConfig(ThinkingLevel.MINIMAL),
-            systemInstruction = content { text(systemText) },
-        )
-    }
-
-    private val primaryThoughtModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = PRIMARY_MODEL,
-            generationConfig = thoughtConfig(ThinkingLevel.LOW),
-            systemInstruction = content { text(systemText) },
-        )
-    }
-
-    private val fallbackThoughtModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = FALLBACK_MODEL,
-            generationConfig = thoughtConfig(ThinkingLevel.MINIMAL),
-            systemInstruction = content { text(systemText) },
-        )
-    }
-
-    private val primaryChatModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = PRIMARY_MODEL,
-            generationConfig = chatConfig(ThinkingLevel.LOW),
-            systemInstruction = content { text(systemText) },
-        )
-    }
-
-    private val fallbackChatModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = FALLBACK_MODEL,
-            generationConfig = chatConfig(ThinkingLevel.MINIMAL),
-            systemInstruction = content { text(systemText) },
-        )
-    }
-
-    private fun isTransientFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) return true
-        if (e is ServerException) {
-            val msg = e.message.orEmpty().lowercase()
-            if ("app check" in msg || NON_TRANSIENT_HTTP_REGEX.containsMatchIn(msg)) return false
-            return TRANSIENT_HTTP_REGEX.containsMatchIn(msg) || TRANSIENT_PHRASES.any { it in msg }
+    private fun requireApiKey(): String {
+        val key = BuildConfig.GEMINI_API_KEY.trim()
+        if (key.isEmpty() || key == PLACEHOLDER_KEY) {
+            throw IllegalStateException(
+                "GEMINI_API_KEY is missing. Add your Gemini API key in the Secrets panel in AI Studio and rebuild.",
+            )
         }
-        return false
+        return key
     }
 
-    private suspend fun <T> runWithFallback(
-        primary: GenerativeModel,
-        fallback: GenerativeModel,
-        block: suspend (GenerativeModel) -> T,
-    ): T {
+    private fun stringSchema(description: String, nullable: Boolean = false): JSONObject =
+        JSONObject()
+            .put("type", "STRING")
+            .put("description", description)
+            .apply { if (nullable) put("nullable", true) }
+
+    private fun enumSchema(values: List<String>, description: String, nullable: Boolean = false): JSONObject =
+        JSONObject()
+            .put("type", "STRING")
+            .put("enum", JSONArray(values))
+            .put("description", description)
+            .apply { if (nullable) put("nullable", true) }
+
+    private fun integerSchema(description: String, nullable: Boolean = false): JSONObject =
+        JSONObject()
+            .put("type", "INTEGER")
+            .put("description", description)
+            .apply { if (nullable) put("nullable", true) }
+
+    private fun numberSchema(description: String, nullable: Boolean = false): JSONObject =
+        JSONObject()
+            .put("type", "NUMBER")
+            .put("description", description)
+            .apply { if (nullable) put("nullable", true) }
+
+    private fun arraySchema(items: JSONObject, description: String): JSONObject =
+        JSONObject()
+            .put("type", "ARRAY")
+            .put("items", items)
+            .put("description", description)
+
+    private fun objSchema(
+        properties: Map<String, JSONObject>,
+        required: List<String> = properties.keys.toList(),
+    ): JSONObject = JSONObject()
+        .put("type", "OBJECT")
+        .put("properties", JSONObject().apply { properties.forEach { (k, v) -> put(k, v) } })
+        .put("required", JSONArray(required))
+
+    private val analysisSchema: JSONObject by lazy {
+        val actionItem = objSchema(
+            properties = mapOf(
+                "type" to enumSchema(
+                    listOf("CLICK_INDEX", "SCROLL_DOWN", "SCROLL_UP", "ZOOM_IN", "ZOOM_OUT", "NAVIGATE", "PREPARE_ORDER"),
+                    "Action type for the browser",
+                ),
+                "label" to stringSchema("Short button label"),
+                "reason" to stringSchema("Why this step helps"),
+                "elementIndex" to integerSchema("DOM index if type is CLICK_INDEX", nullable = true),
+                "targetUrl" to stringSchema("Allowed Exness URL if type is NAVIGATE", nullable = true),
+            ),
+            required = listOf("type", "label", "reason"),
+        )
+        objSchema(
+            properties = mapOf(
+                "symbolDetected" to stringSchema("Detected trading symbol like XAUUSD, EURUSD, BTCUSD, or General Exness Page"),
+                "marketBias" to enumSchema(listOf("BULLISH", "BEARISH", "NEUTRAL", "RANGING"), "Directional bias"),
+                "confidenceScore" to integerSchema("Confidence percentage from 0 to 100"),
+                "chartPattern" to stringSchema("Detected chart structure or page state"),
+                "summary" to stringSchema("Concise institutional analysis of the visible Exness screen"),
+                "entryZone" to stringSchema("Potential entry price or zone"),
+                "stopLoss" to stringSchema("Suggested stop loss level"),
+                "takeProfit" to stringSchema("Suggested take profit target level"),
+                "riskRewardRatio" to stringSchema("Risk to reward ratio such as 1:2.5"),
+                "predictedNextMove" to stringSchema("Short-term predicted next price move and invalidation trigger"),
+                "recommendedStrategy" to stringSchema("Best matching strategy name and brief rationale"),
+                "indicatorsRead" to arraySchema(stringSchema("Signal"), "Key signals, price action observations, or DOM cues"),
+                "riskWarnings" to arraySchema(stringSchema("Warning"), "Risk factors and cautions before entering"),
+                "suggestedActions" to arraySchema(actionItem, "Up to 5 actionable next browser steps"),
+            ),
+        )
+    }
+
+    private val strategySchema: JSONObject by lazy {
+        objSchema(
+            properties = mapOf(
+                "title" to stringSchema("Short professional strategy name"),
+                "symbol" to stringSchema("Target instrument"),
+                "timeframe" to stringSchema("Target chart timeframe"),
+                "style" to stringSchema("Trading style"),
+                "summary" to stringSchema("Overview of market edge and conditions"),
+                "entryRules" to stringSchema("Step-by-step entry confirmation checklist"),
+                "exitRules" to stringSchema("Take profit and trailing stop exit rules"),
+                "riskRules" to stringSchema("Position sizing, stop loss, and session limits"),
+                "indicators" to stringSchema("Comma-separated indicators and settings"),
+            ),
+        )
+    }
+
+    private val copilotCommandSchema: JSONObject by lazy {
+        objSchema(
+            properties = mapOf(
+                "replyText" to stringSchema("Natural, human-like spoken reply to Boss (1-3 sentences) describing what you are doing, fetching, or thinking."),
+                "commandType" to enumSchema(
+                    listOf(
+                        "NONE",
+                        "READY_ORDER",
+                        "PLACE_ORDER",
+                        "CLOSE_ORDER",
+                        "CLOSE_ALL",
+                        "CLICK_INDEX",
+                        "SCROLL_DOWN",
+                        "SCROLL_UP",
+                        "ZOOM_IN",
+                        "ZOOM_OUT",
+                        "ANALYZE_PAGE",
+                        "NAVIGATE",
+                        "PLAY_YOUTUBE",
+                        "PLAY_SONG",
+                        "SHOW_IMAGE",
+                    ),
+                    "Action command for Tron AI's live Android execution & media bridge to perform automatically right now.",
+                ),
+                "side" to enumSchema(listOf("BUY", "SELL"), "Order direction if READY_ORDER or PLACE_ORDER", nullable = true),
+                "lots" to numberSchema("Lot size if READY_ORDER or PLACE_ORDER (default 0.01 if unspecified)", nullable = true),
+                "stopLoss" to numberSchema("Optional stop loss price level", nullable = true),
+                "takeProfit" to numberSchema("Optional take profit price level", nullable = true),
+                "symbol" to stringSchema("Optional trading pair filter such as XAUUSD or EURUSD", nullable = true),
+                "elementIndex" to integerSchema("DOM index if commandType is CLICK_INDEX", nullable = true),
+                "targetUrl" to stringSchema("Official Exness HTTPS URL if commandType is NAVIGATE", nullable = true),
+                "youtubeQuery" to stringSchema("Descriptive YouTube video search query for auto-fetch & playback", nullable = true),
+                "musicQuery" to stringSchema("Song title, artist, or vibe search query for auto-fetch & playback", nullable = true),
+                "imageQuery" to stringSchema("Descriptive image search query to auto-fetch real images into chat", nullable = true),
+            ),
+            required = listOf("replyText", "commandType"),
+        )
+    }
+
+    private val thoughtPulseSchema: JSONObject by lazy {
+        objSchema(
+            properties = mapOf(
+                "thoughtText" to stringSchema("Spontaneous, lively 1-2 sentence spoken thought to Boss just like a friend sitting beside them."),
+                "category" to enumSchema(
+                    listOf("CHAT", "GRAPH", "ENTRY", "EXIT", "STORY", "YOUTUBE", "MUSIC", "IMAGE"),
+                    "Type of spontaneous companion remark or auto-fetched media drop",
+                ),
+                "youtubeQuery" to stringSchema("Optional descriptive YouTube video query when category is YOUTUBE", nullable = true),
+                "musicQuery" to stringSchema("Optional song/music query when category is MUSIC", nullable = true),
+                "imageQuery" to stringSchema("Optional visual/image search query when category is IMAGE", nullable = true),
+            ),
+            required = listOf("thoughtText", "category"),
+        )
+    }
+
+    private fun buildGenerationConfig(maxTokens: Int, schema: JSONObject?): JSONObject =
+        JSONObject().apply {
+            put("maxOutputTokens", maxTokens)
+            if (schema != null) {
+                put("responseMimeType", "application/json")
+                put("responseSchema", schema)
+            }
+        }
+
+    private fun bitmapToBase64Jpeg(bitmap: Bitmap): String {
+        val stream = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, 82, stream)
+        return Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP)
+    }
+
+    private fun userContent(text: String, screenshot: Bitmap? = null): JSONObject {
+        val parts = JSONArray()
+        if (screenshot != null) {
+            parts.put(
+                JSONObject().put(
+                    "inlineData",
+                    JSONObject()
+                        .put("mimeType", "image/jpeg")
+                        .put("data", bitmapToBase64Jpeg(screenshot)),
+                ),
+            )
+        }
+        parts.put(JSONObject().put("text", text))
+        return JSONObject()
+            .put("role", "user")
+            .put("parts", parts)
+    }
+
+    private fun historyContents(history: List<ChatMessage>, limit: Int): JSONArray =
+        JSONArray().apply {
+            history.takeLast(limit).forEach { msg ->
+                put(
+                    JSONObject()
+                        .put("role", if (msg.isUser) "user" else "model")
+                        .put("parts", JSONArray().put(JSONObject().put("text", msg.text))),
+                )
+            }
+        }
+
+    private fun executeSingleCall(
+        client: OkHttpClient,
+        model: String,
+        apiKey: String,
+        bodyJson: JSONObject,
+    ): String {
+        val url = "$GEMINI_API_BASE/$model:generateContent"
+        val request = Request.Builder()
+            .url(url)
+            .addHeader("x-goog-api-key", apiKey)
+            .addHeader("Content-Type", "application/json")
+            .post(bodyJson.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        client.newCall(request).execute().use { response ->
+            val raw = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                val apiMsg = runCatching {
+                    JSONObject(raw).optJSONObject("error")?.optString("message")
+                }.getOrNull()?.takeIf { it.isNotBlank() } ?: "HTTP ${response.code}"
+
+                if (response.code == 429 || response.code == 503 || response.code == 504) {
+                    throw TransientApiException("Gemini temporarily unavailable ($apiMsg)")
+                }
+                throw IllegalStateException("Gemini API error: $apiMsg")
+            }
+
+            val root = JSONObject(raw)
+            val candidates = root.optJSONArray("candidates")
+                ?: throw IllegalStateException("Gemini returned no candidates.")
+            val first = candidates.optJSONObject(0)
+                ?: throw IllegalStateException("Gemini returned an empty response.")
+            val parts = first.optJSONObject("content")?.optJSONArray("parts")
+                ?: throw IllegalStateException("Gemini returned no content parts.")
+
+            val sb = StringBuilder()
+            for (i in 0 until parts.length()) {
+                val part = parts.optJSONObject(i) ?: continue
+                if (part.optBoolean("thought", false)) continue
+                val text = part.optString("text", "")
+                if (text.isNotEmpty()) sb.append(text)
+            }
+            return sb.toString()
+        }
+    }
+
+    private suspend fun generateWithFallback(
+        contents: JSONArray,
+        maxTokens: Int,
+        schema: JSONObject?,
+    ): String = withContext(Dispatchers.IO) {
+        val apiKey = requireApiKey()
+        val payload = JSONObject()
+            .put(
+                "systemInstruction",
+                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemText))),
+            )
+            .put("contents", contents)
+            .put("generationConfig", buildGenerationConfig(maxTokens, schema))
+
         try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out; falling back to $FALLBACK_MODEL", e)
+            executeSingleCall(primaryClient, PRIMARY_MODEL, apiKey, payload)
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
-            if (!isTransientFailure(e)) throw e
+        } catch (e: SocketTimeoutException) {
+            Log.w(TAG, "Primary model timed out; falling back to $FALLBACK_MODEL", e)
+            executeSingleCall(fallbackClient, FALLBACK_MODEL, apiKey, payload)
+        } catch (e: TransientApiException) {
             Log.w(TAG, "Primary model hit transient error; falling back to $FALLBACK_MODEL", e)
+            executeSingleCall(fallbackClient, FALLBACK_MODEL, apiKey, payload)
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
     }
 
     suspend fun analyzeExnessPage(
@@ -408,39 +413,24 @@ class TronAiEngine {
             }
         }
 
-        val promptContent: Content = content {
-            snapshot.screenshot?.let { bitmap -> image(bitmap) }
-            text(
-                """
-                Analyze this live Exness browser page and produce a full structured trading & action report.
-                URL: ${snapshot.url}
-                Title: ${snapshot.title}
-                User Focus: ${userGoal.ifBlank { "Scan chart/page for potential trade entries, exits, targets, predicted next move, and next clickable browser actions." }}
+        val promptText = """
+            Analyze this live Exness browser page and produce a full structured trading & action report.
+            URL: ${snapshot.url}
+            Title: ${snapshot.title}
+            User Focus: ${userGoal.ifBlank { "Scan chart/page for potential trade entries, exits, targets, predicted next move, and next clickable browser actions." }}
 
-                Visible Page Text (truncated):
-                ${snapshot.visibleTextSnippet.ifBlank { "(Page text empty or rendering canvas)" }}
+            Visible Page Text (truncated):
+            ${snapshot.visibleTextSnippet.ifBlank { "(Page text empty or rendering canvas)" }}
 
-                Clickable DOM Elements:
-                $elementsBlock
+            Clickable DOM Elements:
+            $elementsBlock
 
-                If the page is a login or account dashboard rather than a live chart, clearly report that in chartPattern/summary and suggest helpful navigation (e.g., to https://my.exness.com/webtrading/) or scrolling/button clicks from the element list.
-                """.trimIndent(),
-            )
-        }
+            If the page is a login or account dashboard rather than a live chart, clearly report that in chartPattern/summary and suggest helpful navigation (e.g., to https://my.exness.com/webtrading/) or scrolling/button clicks from the element list.
+        """.trimIndent()
 
-        val jsonText = runWithFallback(primaryAnalysisModel, fallbackAnalysisModel) { model ->
-            val sb = StringBuilder()
-            model.generateContentStream(promptContent).collect { chunk ->
-                val delta = chunk.text
-                if (!delta.isNullOrEmpty()) sb.append(delta)
-            }
-            sb.toString()
-        }
-
-        if (jsonText.isBlank()) {
-            error("Gemini returned an empty analysis response.")
-        }
-
+        val contents = JSONArray().put(userContent(promptText, snapshot.screenshot))
+        val jsonText = generateWithFallback(contents, maxTokens = 4096, schema = analysisSchema)
+        if (jsonText.isBlank()) error("Gemini returned an empty analysis response.")
         return parseAnalysisJson(jsonText, snapshot)
     }
 
@@ -475,7 +465,6 @@ class TronAiEngine {
                     domMatch?.isSensitive == true ||
                     ExnessDomainPolicy.isSensitiveTradingAction(label)
 
-                // Guardrail: reject non-Exness suggested URLs
                 val safeUrl = rawUrl?.takeIf { ExnessDomainPolicy.isAllowedUrl(it) }
                 if (type == "NAVIGATE" && safeUrl == null) continue
 
@@ -526,18 +515,9 @@ class TronAiEngine {
             Provide concrete, testable entry, exit, and risk rules.
         """.trimIndent()
 
-        val jsonText = runWithFallback(primaryStrategyModel, fallbackStrategyModel) { model ->
-            val sb = StringBuilder()
-            model.generateContentStream(prompt).collect { chunk ->
-                val delta = chunk.text
-                if (!delta.isNullOrEmpty()) sb.append(delta)
-            }
-            sb.toString()
-        }
-
-        if (jsonText.isBlank()) {
-            error("Gemini returned an empty strategy response.")
-        }
+        val contents = JSONArray().put(userContent(prompt))
+        val jsonText = generateWithFallback(contents, maxTokens = 4096, schema = strategySchema)
+        if (jsonText.isBlank()) error("Gemini returned an empty strategy response.")
 
         val json = JSONObject(jsonText)
         return StrategyDraft(
@@ -560,9 +540,6 @@ class TronAiEngine {
         instantArmed: Boolean,
         history: List<ChatMessage>,
     ): CopilotCommandResponse {
-        val formattedHistory = history.takeLast(6).map { msg ->
-            content(if (msg.isUser) "user" else "model") { text(msg.text) }
-        }
         val modeNote = when {
             bossOutActive -> "Execution Mode: BOSS OUT ON (all commands run immediately without asking)."
             instantArmed -> "Execution Mode: INSTANT ARMED (orders run immediately on Exness)."
@@ -587,16 +564,8 @@ class TronAiEngine {
             - If Boss asks to click a button by index, scroll, zoom, or open an Exness page, emit the matching commandType.
         """.trimIndent()
 
-        val jsonText = runWithFallback(primaryCommandModel, fallbackCommandModel) { model ->
-            val chat = model.startChat(history = formattedHistory)
-            val sb = StringBuilder()
-            chat.sendMessageStream(promptText).collect { chunk ->
-                val delta = chunk.text
-                if (!delta.isNullOrEmpty()) sb.append(delta)
-            }
-            sb.toString()
-        }
-
+        val contents = historyContents(history, limit = 6).put(userContent(promptText))
+        val jsonText = generateWithFallback(contents, maxTokens = 2048, schema = copilotCommandSchema)
         if (jsonText.isBlank()) error("Gemini returned an empty command response.")
         return parseCommandJson(jsonText)
     }
@@ -671,14 +640,8 @@ class TronAiEngine {
             Do NOT sound robotic or repeat phrases. Speak naturally to Boss in 1-2 punchy sentences.
         """.trimIndent()
 
-        val jsonText = runWithFallback(primaryThoughtModel, fallbackThoughtModel) { model ->
-            val sb = StringBuilder()
-            model.generateContentStream(prompt).collect { chunk ->
-                val delta = chunk.text
-                if (!delta.isNullOrEmpty()) sb.append(delta)
-            }
-            sb.toString()
-        }
+        val contents = JSONArray().put(userContent(prompt))
+        val jsonText = generateWithFallback(contents, maxTokens = 1024, schema = thoughtPulseSchema)
 
         val json = runCatching { JSONObject(jsonText) }.getOrNull()
         val ytQuery = if (json != null && json.has("youtubeQuery") && !json.isNull("youtubeQuery")) {
@@ -718,28 +681,16 @@ class TronAiEngine {
         history: List<ChatMessage>,
         onPartialText: (String) -> Unit,
     ): String {
-        val formattedHistory = history.takeLast(8).map { msg ->
-            content(if (msg.isUser) "user" else "model") { text(msg.text) }
-        }
         val contextualPrompt = if (pageContextSummary.isNotBlank()) {
             "Current Exness Browser Context:\n$pageContextSummary\n\nUser Question: $userMessage"
         } else {
             userMessage
         }
 
-        val result = runWithFallback(primaryChatModel, fallbackChatModel) { model ->
-            val chat = model.startChat(history = formattedHistory)
-            val sb = StringBuilder()
-            chat.sendMessageStream(contextualPrompt).collect { chunk ->
-                val delta = chunk.text
-                if (!delta.isNullOrEmpty()) {
-                    sb.append(delta)
-                    onPartialText(sb.toString())
-                }
-            }
-            sb.toString()
-        }
+        val contents = historyContents(history, limit = 8).put(userContent(contextualPrompt))
+        val result = generateWithFallback(contents, maxTokens = 2048, schema = null)
         if (result.isBlank()) error("Gemini returned an empty reply.")
+        onPartialText(result)
         return result
     }
 }
